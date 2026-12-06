@@ -161,7 +161,7 @@ const SCHEMA_VERSION = 13;
 
 // 画面ヘッダーに出すビルド版数。改修したら必ずここを更新すること。
 // 「更新版を開けているか」をブラウザのキャッシュに惑わされず確認するための目印。
-const BUILD_LABEL = "2026-10-23 版";
+const BUILD_LABEL = "2026-12-06 版";
 
 // 旧データ(v1)を新形式(v2/v3/v4/v5/v6/v7/v8)へ移行する。既存フィールドの欠損補完のみ行い、
 // 既にある値は絶対に上書きしない。v1→v8を1回のmigrateData()呼び出しで
@@ -767,6 +767,22 @@ function invoiceItemSummary(items, products) {
   return <React.Fragment>{lines}</React.Fragment>;
 }
 
+// ---- 取引No採番: T-YYYYMMDD-NNN。同じ日付の取引Noの最大+1 (2026-12-05) ----
+// 以前は「全取引の件数+1」だったため、削除や2台同時利用、共有DB側(発注入力シート)の取り込みで
+// 同じ番号が出ることがあった。共有DBの「発注入力の取り込み.gs」の nextTransactionNo_ と同じ規則。
+function nextTransactionNo(transactions, ymd) {
+  const prefix = `T-${String(ymd||"").replace(/-/g,"")}-`;
+  let max = 0;
+  (transactions||[]).forEach(t => {
+    const no = String(t.transactionNo||"");
+    if (no.startsWith(prefix)) {
+      const n = parseInt(no.slice(prefix.length), 10);
+      if (!isNaN(n) && n > max) max = n;
+    }
+  });
+  return prefix + String(max+1).padStart(3,"0");
+}
+
 function findPrice(prices, partnerId, productId, sanchi, date, priceType) {
   const dt = new Date(date);
   const matched = (prices||[]).filter(p =>
@@ -1328,9 +1344,47 @@ async function backendPing(config){
   try { const r = await backendCall(config, {action:"ping"}); return !!(r && r.ok); }
   catch(e) { console.warn("backend ping failed", e); return false; }
 }
+// ---- 発注書にあるのにマスタに無い名前（GAS「発注書の取り込み」が pullAll の応答で返す） ----
+// 共有DBには保存しない表示専用の一覧。商品・取引先・単価マスタの画面に薄い行で「登録してください」と出す。
+// 登録すると、次の取り込みを待たずにこの画面側の照合ですぐ消える（obMissingStillNeeded）。
+const OB_MISSING_LS = "kk_orderBookMissing";
+let __obMissing = (()=>{ try { const v = JSON.parse(localStorage.getItem(OB_MISSING_LS)||"[]"); return Array.isArray(v)?v:[]; } catch(e){ return []; } })();
+function setOrderBookMissing(list){
+  __obMissing = list;
+  try { localStorage.setItem(OB_MISSING_LS, JSON.stringify(list)); } catch(e) {}
+  window.dispatchEvent(new Event("kk-obmissing"));
+}
+function useOrderBookMissing(type){
+  const [v,setV] = useState(__obMissing);
+  useEffect(()=>{ const f=()=>setV(__obMissing); window.addEventListener("kk-obmissing",f); return ()=>window.removeEventListener("kk-obmissing",f); },[]);
+  return v.filter(m=>m && m.type===type);
+}
+// GASの normName_ と同じ（NFKC・空白除去・『』→「」・小文字）
+const obNorm = s => String(s==null?"":s).normalize("NFKC").replace(/[\s　]/g,"").replace(/『/g,"「").replace(/』/g,"」").toLowerCase();
+const obFindPartners = (data,name) => (data.partners||[]).filter(p=>obNorm(p.name)===obNorm(name) || (p.formalName && obNorm(p.formalName)===obNorm(name)));
+const obLivePartner = (data,name,role) => obFindPartners(data,name).find(p=>(p.type==="both"||p.type===role) && p.active!==false && !p.suspended);
+const obLiveProduct = (data,name) => (data.products||[]).find(p=>obNorm(p.name)===obNorm(name) && p.active!==false);
+function obMissingStillNeeded(m, data){
+  if (m.type==="partner") return !obLivePartner(data, m.name, m.role);
+  if (m.type==="product") return !obLiveProduct(data, m.name);
+  if (m.type==="price") {
+    const role = m.priceType==="purchase" ? "supplier" : "customer";
+    const pt = obLivePartner(data, m.partnerName, role), pd = obLiveProduct(data, m.productName);
+    if (!pt || !pd) return true;
+    const d = m.firstDate || "";
+    return !(data.prices||[]).some(x=>x.partnerId===pt.id && x.productId===pd.id && x.sanchi===m.sanchi && x.priceType===m.priceType &&
+      String(x.startDate||"").slice(0,10) <= d && (!x.endDate || String(x.endDate).slice(0,10) >= d));
+  }
+  return false;
+}
+const OB_ROW_STYLE = {color:"#9a9a9a", background:"#fafafa", fontStyle:"italic"};
+const obWhen = m => `${fmtDate(m.firstDate)}〜${fmtDate(m.lastDate)}の${m.count}日分`;
+const obFrom = m => (m.labels||[]).join("・");
+
 async function backendPullAll(config){
   try {
     const r = await backendCall(config, {action:"pullAll"});
+    if (r && r.ok && Array.isArray(r.orderBookMissing)) setOrderBookMissing(r.orderBookMissing);
     return (r && r.ok) ? r.data : null;
   } catch(e) { console.warn("backend pullAll failed", e); return null; }
 }
@@ -1877,6 +1931,7 @@ function App(){
     ["deliveries","納品"],
     ["invoicing","請求"],
     ["processing","加工委託"],
+    ["costcalc","原価・売値計算"],
     ["inventory","在庫"],
     ["payments","入金"],
     ["products","商品マスタ"],
@@ -1961,6 +2016,7 @@ function App(){
       {tab==="deliveries" && <DeliveriesTab data={data} update={update} backendConfig={backendConfig}/>}
       {tab==="invoicing" && <InvoicingTab data={data} update={update} freeeConfig={freeeConfig} backendConfig={backendConfig} onNeedConfig={()=>setShowFreeeConfig(true)}/>}
       {tab==="processing" && <ProcessingTab data={data} update={update}/>}
+      {tab==="costcalc" && <CostCalcTab data={data} update={update}/>}
       {tab==="inventory" && <InventoryTab data={data} update={update}/>}
       {tab==="payments" && <PaymentsTab data={data} update={update}/>}
       {tab==="products" && <ProductsTab data={data} update={update}/>}
@@ -2384,7 +2440,7 @@ function TransactionsTab({data,update}){
         d.transactions = d.transactions.map(x=>x.id===t.id?t:x);
       } else {
         t.id = newId("tx");
-        t.transactionNo = `T-${t.transactionDate.replace(/-/g,"")}-${String(d.transactions.length+1).padStart(3,"0")}`;
+        t.transactionNo = nextTransactionNo(d.transactions, t.transactionDate);
         t.status = t.status || "created";
         d.transactions = [...d.transactions, t];
       }
@@ -2474,7 +2530,7 @@ function TransactionsTab({data,update}){
             const s = data.partners.find(p=>p.id===t.supplierId);
             const g = (t.totalSaleAmount||0)-(t.totalPurchaseAmount||0);
             return <tr key={t.id}>
-              <td>{t.transactionNo}</td>
+              <td>{t.transactionNo}{t.source==="orderSheet" && <div style={{fontSize:10,color:"#555"}} title="共有DBの「発注入力」シートから自動で取り込んだ取引">シート取込{t.orderSheetNo?` ${t.orderSheetNo}`:""}</div>}{(t.source==="orderBook"||t.orderBookKey) && <div style={{fontSize:10,color:"#555"}} title="「【川上荷役】 発注書」から自動で作った（または紐づけた）取引。発注書を直すと請求前なら自動で直る">{t.orderBookLinked?"発注書と紐づけ":"発注書から"}{t.orderBookLabel?` ${t.orderBookLabel}`:""}</div>}</td>
               <td>{fmtDate(t.transactionDate)}</td>
               <td>{c?.name||"-"}</td>
               <td>{s?.name||"-"}</td>
@@ -3055,7 +3111,7 @@ function DeliveriesTab({data,update,backendConfig}){
             const c = data.partners.find(p=>p.id===t.customerId);
             const shipped = hasShipments(t.id);
             return <tr key={t.id}>
-              <td>{t.transactionNo}</td>
+              <td>{t.transactionNo}{t.source==="orderSheet" && <div style={{fontSize:10,color:"#555"}} title="共有DBの「発注入力」シートから自動で取り込んだ取引">シート取込{t.orderSheetNo?` ${t.orderSheetNo}`:""}</div>}{(t.source==="orderBook"||t.orderBookKey) && <div style={{fontSize:10,color:"#555"}} title="「【川上荷役】 発注書」から自動で作った（または紐づけた）取引。発注書を直すと請求前なら自動で直る">{t.orderBookLinked?"発注書と紐づけ":"発注書から"}{t.orderBookLabel?` ${t.orderBookLabel}`:""}</div>}</td>
               <td>{fmtDate(t.transactionDate)}</td>
               <td>{c?.name||"-"}</td>
               <td>{t.sanchi}</td>
@@ -3137,7 +3193,7 @@ function DeliveryNoteIssueModal({tx,data,issuing,issuingFreee,onIssuePdf,onIssue
           <button className="btn btn-secondary" onClick={onIssueFreee} disabled={busy||lines.length===0}>
             {issuingFreee?"送信中...":"納品書発行(freee)"}
           </button>
-          <button className="btn btn-primary" onClick={onIssuePdf} disabled={issuing||lines.length===0}>
+          <button className="btn btn-primary" onClick={onIssuePdf} disabled={busy||lines.length===0}>
             {issuing?"発行中...":"納品書PDF発行"}
           </button>
         </div>
@@ -5877,6 +5933,7 @@ function ProductsTab({data,update}){
   const [search,setSearch] = useState("");
   const [editing,setEditing] = useState(null);
   const filtered = data.products.filter(p=>p.name.toLowerCase().includes(search.toLowerCase()));
+  const obProducts = useOrderBookMissing("product").filter(m=>obMissingStillNeeded(m,data));
   const save = (p) => {
     if (!p.name || !p.name.trim()) { alert("商品名は必須です"); return; }
     update(d=>{
@@ -5917,6 +5974,11 @@ function ProductsTab({data,update}){
       <table>
         <thead><tr><th>商品名</th><th>メーカー/委託先</th><th>カテゴリ</th><th>単位</th><th className="text-right">重量kg</th><th className="text-right">税率</th><th>状態</th><th></th></tr></thead>
         <tbody>
+          {obProducts.map(m=><tr key={"ob-"+m.name} style={OB_ROW_STYLE} title={m.reason}>
+            <td>{m.name}</td>
+            <td colSpan={6}>発注書にあり・未登録 → 登録してください（{obFrom(m)}／{obWhen(m)}）</td>
+            <td><button className="btn btn-secondary btn-sm" onClick={()=>setEditing({name:m.name,unit:"c/s",maker:"",category:"加工用蓮根",taxRate:0.08,active:true,lotManaged:false,weightKg:(Number(String(m.name).match(/(\d+(?:\.\d+)?)kg$/)?.[1])||10),productKind:"product"})}>登録する</button></td>
+          </tr>)}
           {filtered.map(p=><tr key={p.id}>
             <td>{p.name}</td><td>{p.maker}</td>
             <td><span className={"badge "+CATEGORY_BADGE(p.category)}>{p.category}</span></td>
@@ -6010,6 +6072,7 @@ function PartnersTab({data,update}){
   else if (filter==="supplier") list = list.filter(isSupplier);
   else if (filter!=="all") list = list.filter(p=>p.type===filter);
   if (search) list = list.filter(p=>((p.name||"")+(p.formalName||"")).toLowerCase().includes(search.toLowerCase()));
+  const obPartners = useOrderBookMissing("partner").filter(m=>obMissingStillNeeded(m,data));
   const save = p => {
     if (!p.name || !p.name.trim()) { alert("取引先名は必須です"); return; }
     update(d=>{
@@ -6055,6 +6118,17 @@ function PartnersTab({data,update}){
       <table>
         <thead><tr><th>取引先名</th><th>区分</th><th>住所</th><th>TEL</th><th>登録番号</th><th>状態</th><th></th></tr></thead>
         <tbody>
+          {obPartners.map(m=>{
+            const existing = obFindPartners(data, m.name)[0];
+            const roleText = m.role==="supplier" ? "仕入先" : "販売先";
+            return <tr key={"ob-"+m.name+m.role} style={OB_ROW_STYLE} title={m.reason}>
+              <td>{m.name}</td>
+              <td colSpan={5}>{existing
+                ? `発注書で${roleText}として使っています → 停止を外すか区分を直してください（${obFrom(m)}／${obWhen(m)}）`
+                : `発注書にあり・未登録 → ${roleText}として登録してください（${obFrom(m)}／${obWhen(m)}）`}</td>
+              <td><button className="btn btn-secondary btn-sm" onClick={()=>setEditing(existing || {name:m.name,type:m.role==="supplier"?"supplier":"customer",kind:"現行",active:true,isProcessor:false,isCarrier:false,isExport:false,currency:"JPY",invoiceBasis:"delivery",closingDay:"月末",paymentMonthOffset:1,paymentDay:"月末",billingCadence:"afterFullDelivery"})}>{existing?"編集する":"登録する"}</button></td>
+            </tr>;
+          })}
           {list.map(p=><tr key={p.id}>
             <td><strong>{p.name}</strong><br/><small>{p.formalName}</small></td>
             <td>{p.kind}
@@ -6291,6 +6365,7 @@ function PricesTab({data,update}){
   // data.pricesを直接sortすると元配列を壊すので必ずコピーしてから並べ替える。
   const partnerNameOf = id => (data.partners.find(x=>x.id===id)||{}).name || "";
   const productNameOf = id => (data.products.find(x=>x.id===id)||{}).name || "";
+  const obPrices = useOrderBookMissing("price").filter(m=>obMissingStillNeeded(m,data));
   list = [...list].sort((a,b)=>
     partnerNameOf(a.partnerId).localeCompare(partnerNameOf(b.partnerId),"ja") ||
     productNameOf(a.productId).localeCompare(productNameOf(b.productId),"ja") ||
@@ -6390,6 +6465,19 @@ function PricesTab({data,update}){
       <table>
         <thead><tr><th>取引先</th><th>商品</th><th>産地</th><th>種別</th><th className="text-right">単価</th><th>適用期間</th><th></th></tr></thead>
         <tbody>
+          {obPrices.map(m=>{
+            const pt = obLivePartner(data, m.partnerName, m.priceType==="purchase"?"supplier":"customer");
+            const pd = obLiveProduct(data, m.productName);
+            const typeText = m.priceType==="purchase" ? "仕入" : "販売";
+            return <tr key={"ob-"+m.partnerName+m.productName+m.sanchi+m.priceType} style={OB_ROW_STYLE}>
+              <td>{m.partnerName}</td><td>{m.productName}</td><td>{m.sanchi}</td><td>{typeText}</td>
+              <td className="text-right">未登録</td>
+              <td style={{fontSize:11}}>発注書にあり → 登録してください（{fmtDate(m.firstDate)}から必要・{m.count}日分）{m.priceType==="purchase"?" ※無いと仕入0円で記録":""}</td>
+              <td>{pd && pt
+                ? <button className="btn btn-secondary btn-sm" onClick={()=>setEditing({partnerId:pt.id,productId:pd.id,sanchi:m.sanchi,priceType:m.priceType,unitPrice:0,taxRate:0.08,startDate:m.firstDate||today(),endDate:""})}>登録する</button>
+                : <span style={{fontSize:10}}>{!pd?"先に商品マスタへ":"先に取引先マスタへ"}</span>}</td>
+            </tr>;
+          })}
           {list.slice(0,300).map(p=>{
             const pt = data.partners.find(x=>x.id===p.partnerId);
             const pd = data.products.find(x=>x.id===p.productId);
@@ -7102,7 +7190,7 @@ function QuotationConvertModal({quotation,data,update,onClose}){
       d.transactions = d.transactions || [];
       const newTx = {
         id: txId,
-        transactionNo: `T-${today().replace(/-/g,"")}-${String(d.transactions.length+1).padStart(3,"0")}`,
+        transactionNo: nextTransactionNo(d.transactions, today()),
         transactionDate: today(), orderDate: today(),
         customerId: current.customerId, supplierId: "",
         sanchi: current.sanchi, sanchiOther: current.sanchiOther||null,
@@ -7295,6 +7383,348 @@ function buildProcessingMovements(order, d) {
       lotId:l.lotId, inQty:Number(l.qty||0), unit:p?.unit||"", movementType:"processing_in"}));
   });
   return movements;
+}
+
+// ================================================================
+// 原価・売値計算 (2026-11-23 追加)
+// 冷凍原料(カワカミ蓮根から仕入) → 委託先で加工(OEM) → 完成品、の「見込み」原価を積み上げ、
+// 上乗せ率から売値を出す。実績は加工委託タブ(processingCosts)。こちらは見積・値決め用。
+//
+// ・上乗せ率は社長の指定で「原価に上乗せする割合」: 売値 = 原価 × (1 + 上乗せ率)
+//   アプリの他の画面の「粗利率」は売値に対する割合なので、混同しないよう両方を並べて出す。
+// ・1荷姿(商品の単位。c/sなど)の重さは商品マスタの weightKg。単価マスタの単価も1荷姿あたり。
+// ・条件は商品レコードの costPlans[委託先ID] に保存する。新しいエンティティを作らないため
+//   BACKEND_ENTITIES / Code.gs の変更は不要(productsは1行=JSON丸ごと保存される)。
+// ・単価マスタへの登録は既存と同じ findOverlappingPrice で期間重複を止める。
+// ================================================================
+const costNum = v => (v===""||v==null||isNaN(Number(v))) ? 0 : Number(v);
+const costYen = n => n==null||isNaN(n) ? "—" : "¥"+Math.round(n).toLocaleString();
+
+// 原料の1kgあたり仕入単価。単価マスタの単価は原料商品の1荷姿あたりなので重さで割る。
+function costCalcMaterialPerKg(data, supplierId, rawProductId, sanchi, date) {
+  if (!supplierId || !rawProductId) return null;
+  const pr = findPrice(data.prices, supplierId, rawProductId, sanchi, date, "purchase");
+  if (!pr) return null;
+  const raw = (data.products||[]).find(p=>p.id===rawProductId);
+  const w = Number(raw?.weightKg||0);
+  return w>0 ? Number(pr.unitPrice||0)/w : Number(pr.unitPrice||0);
+}
+
+// 完了した加工委託のうち、この委託先でこの完成品を作ったものの歩留まり平均(%)。無ければnull。
+function costCalcYieldHistory(data, processorId, productId) {
+  let inKg=0, outKg=0, n=0;
+  (data.processingOrders||[]).forEach(o=>{
+    if (o.status!=="completed" || o.processorId!==processorId) return;
+    if (!(o.outputs||[]).some(l=>l.productId===productId)) return;
+    const y = processingYield(o, data.products||[]);
+    if (y.inputKg>0) { inKg+=y.inputKg; outKg+=y.outputKg; n++; }
+  });
+  return n>0 ? {pct: outKg/inKg*100, count:n} : null;
+}
+
+// 計算本体(純粋関数)。原料と原料の運賃は歩留まりで割る(完成品1kgを作るのに原料が1/歩留まり kg 要るため)。
+function costCalcCompute(inp, caseKg) {
+  const y = costNum(inp.yieldPct)/100;
+  if (!(y>0) || !(caseKg>0)) return null;
+  const material = costNum(inp.materialPerKg)/y;          // 円/完成品kg
+  const rawFreight = costNum(inp.rawFreightPerKg)/y;      // 円/完成品kg
+  const fee = costNum(inp.feePerKg);                      // 円/完成品kg
+  const perKgPart = material + rawFreight + fee;
+  const packaging = costNum(inp.packagingPerCase);
+  const outFreight = costNum(inp.outFreightPerCase);
+  const storage = costNum(inp.storagePerCase);
+  const other = costNum(inp.otherPerCase);
+  const costPerCase = perKgPart*caseKg + packaging + outFreight + storage + other;
+  const markup = costNum(inp.markupPct)/100;
+  const pricePerCase = Math.round(costPerCase*(1+markup));
+  const profitPerCase = pricePerCase - costPerCase;
+  return {
+    rows: [
+      {label:"冷凍原料（÷歩留まり）", perKg: material, perCase: material*caseKg},
+      {label:"原料の運賃（÷歩留まり）", perKg: rawFreight, perCase: rawFreight*caseKg},
+      {label:"加工賃", perKg: fee, perCase: fee*caseKg},
+      {label:"包材", perKg: packaging/caseKg, perCase: packaging},
+      {label:"完成品の運賃", perKg: outFreight/caseKg, perCase: outFreight},
+      {label:"冷凍庫の保管料", perKg: storage/caseKg, perCase: storage},
+      {label:"その他", perKg: other/caseKg, perCase: other},
+    ],
+    costPerCase, costPerKg: costPerCase/caseKg,
+    pricePerCase, pricePerKg: pricePerCase/caseKg,
+    profitPerCase,
+    markupPct: costNum(inp.markupPct),
+    marginOnSalePct: pricePerCase>0 ? profitPerCase/pricePerCase*100 : null,
+  };
+}
+
+const COSTCALC_BLANK = {
+  rawProductId:"", supplierId:"", materialPerKg:"", rawFreightPerKg:"",
+  yieldPct:"", feePerKg:"", packagingPerCase:"", outFreightPerCase:"", storagePerCase:"", otherPerCase:"",
+  markupPct:"30", caseKg:"",
+};
+
+function CostCalcTab({data,update}){
+  const products = data.products||[];
+  const partners = data.partners||[];
+  const activeP = p => !(p.suspended || p.active===false);
+  const processors = partners.filter(p=>p.isProcessor && activeP(p));
+  const suppliers = partners.filter(p=>isSupplier(p) && activeP(p));
+  const customers = partners.filter(p=>isCustomer(p) && activeP(p));
+  const [productId,setProductId] = useState("");
+  const [processorId,setProcessorId] = useState(processors[0]?.id||"");
+  const [sanchi,setSanchi] = useState("熊本");
+  const [date,setDate] = useState(today());
+  const [f,setF] = useState(COSTCALC_BLANK);
+  const [registering,setRegistering] = useState(null);
+  const set = (k,v) => setF(prev=>({...prev,[k]:v}));
+  const product = products.find(p=>p.id===productId);
+
+  // 委託先に加工賃が登録されている完成品だけを候補にする(加工方法の比較もこの範囲)
+  const feeProducts = products.filter(p=>p.active!==false &&
+    (data.prices||[]).some(r=>r.priceType==="processing" && r.partnerId===processorId && r.productId===p.id));
+  const otherProducts = products.filter(p=>p.active!==false && !feeProducts.includes(p));
+
+  // 自動で入る値(マスタ・実績から)。入力欄が空のときだけ使う。
+  const autoFor = (pid, base) => {
+    const pd = products.find(p=>p.id===pid);
+    const fee = findPrice(data.prices, processorId, pid, sanchi, date, "processing");
+    const hist = costCalcYieldHistory(data, processorId, pid);
+    return {
+      materialPerKg: costCalcMaterialPerKg(data, base.supplierId, base.rawProductId, sanchi, date),
+      feePerKg: fee ? Number(fee.unitPrice||0) : null,
+      yieldPct: hist ? hist.pct : (data.meta?.defaultYieldRate ?? 0.9)*100,
+      yieldFrom: hist ? `加工委託の実績 ${hist.count}件の平均` : "初期値（設定の目安歩留まり）",
+      caseKg: Number(pd?.weightKg||0) || null,
+    };
+  };
+  const auto = autoFor(productId, f);
+  const pick = (k) => f[k]!=="" && f[k]!=null ? f[k] : (auto[k]!=null ? auto[k] : "");
+  const effective = {...f,
+    materialPerKg: pick("materialPerKg"), feePerKg: pick("feePerKg"), yieldPct: pick("yieldPct")};
+  const caseKg = costNum(pick("caseKg"));
+  const result = product ? costCalcCompute(effective, caseKg) : null;
+
+  // 商品・委託先を選び直したら、保存済みの条件があれば読み込む
+  const loadPlan = (pid, procId) => {
+    const pd = products.find(p=>p.id===pid);
+    const saved = pd?.costPlans?.[procId];
+    if (saved) { setF({...COSTCALC_BLANK, ...saved.inputs}); if (saved.sanchi) setSanchi(saved.sanchi); }
+    else setF(prev=>({...COSTCALC_BLANK, rawProductId:prev.rawProductId, supplierId:prev.supplierId,
+      markupPct:prev.markupPct}));
+  };
+  const savedPlan = product?.costPlans?.[processorId];
+
+  const savePlan = () => {
+    if (!product) return;
+    const plan = {inputs:{...f}, sanchi, savedAt:new Date().toISOString(),
+      result: result ? {costPerCase:Math.round(result.costPerCase), pricePerCase:result.pricePerCase, markupPct:result.markupPct} : null};
+    const before = product;
+    const after = {...product, costPlans:{...(product.costPlans||{}), [processorId]:plan}};
+    update(d=>{
+      d.products = d.products.map(p=>p.id===product.id?after:p);
+      return addAuditLog(d, {action:"update", targetType:"product", targetId:product.id, before, after,
+        reason:"原価・売値計算の条件を保存"});
+    });
+  };
+
+  const registerPrice = r => {
+    const rec = {partnerId:r.customerId, productId:product.id, sanchi:r.sanchi, priceType:"sale",
+      unitPrice:Number(r.unitPrice), taxRate:Number(r.taxRate), currency:"JPY", startDate:r.startDate, endDate:r.endDate||"",
+      note:`原価・売値計算より（原価${costYen(result?.costPerCase)}／上乗せ${result?.markupPct}%）`};
+    const errors = [];
+    if (!rec.partnerId) errors.push("お客様を選んでください");
+    if (!rec.startDate) errors.push("適用開始日は必須です");
+    if (!(rec.unitPrice>0)) errors.push("販売単価を入れてください");
+    const ov = rec.partnerId && rec.startDate ? findOverlappingPrice(data.prices||[], rec) : null;
+    if (ov) errors.push(`このお客様・商品・産地には、期間が重なる販売単価がすでにあります（${fmtDate(ov.startDate)}〜${ov.endDate?fmtDate(ov.endDate):"無期限"}、${yen(ov.unitPrice)}）。\n単価マスタで今の単価に「適用終了日」を入れてから登録してください。`);
+    if (errors.length) { alert("登録できません:\n・"+errors.join("\n・")); return; }
+    rec.id = newId("price");
+    update(d=>{
+      d.prices = d.prices||[]; d.prices.push(rec);
+      return addAuditLog(d, {action:"create", targetType:"price", targetId:rec.id, before:null, after:rec});
+    });
+    setRegistering(null);
+    alert("単価マスタに販売単価を登録しました。見積・取引でこのお客様にこの商品を選ぶと自動で入ります。");
+  };
+
+  // 加工方法(=この委託先に加工賃がある完成品)を同じ原料・費用で並べて比べる。
+  // 保存済みの条件がある商品はその包材などを使う(荷姿で包材が違うため)。
+  const compareRows = feeProducts.map(pd=>{
+    const saved = pd.costPlans?.[processorId]?.inputs;
+    // 保存していない商品には、今の入力のうち商品ごとに違う値(加工賃・歩留まり・重さ)を持ち込まない
+    const base = saved ? {...COSTCALC_BLANK, ...saved}
+      : (pd.id===productId ? {...f} : {...f, feePerKg:"", yieldPct:"", caseKg:""});
+    const a = autoFor(pd.id, base);
+    const pk = k => base[k]!=="" && base[k]!=null ? base[k] : (a[k]!=null ? a[k] : "");
+    const eff = {...base, materialPerKg:pk("materialPerKg"), feePerKg:pk("feePerKg"), yieldPct:pk("yieldPct"),
+      markupPct: f.markupPct};
+    return {pd, saved:!!saved, eff, r: costCalcCompute(eff, costNum(pk("caseKg")))};
+  });
+
+  // 空欄のときはマスタ・実績から入る値を薄い字で見せる(空欄に見えて不安にならないように)
+  const numInput = (k, placeholder) => (
+    <input type="number" min="0" step="any" value={f[k]}
+      placeholder={auto[k]!=null ? String(Math.round(Number(auto[k])*10)/10) : placeholder}
+      onChange={e=>set(k,e.target.value)} style={{textAlign:"right"}}/>
+  );
+  const autoNote = (k, unit) => auto[k]!=null
+    ? <span style={{fontSize:11,color:"#666"}}>空欄なら {k==="yieldPct"?Number(auto[k]).toFixed(1)+"%":k==="caseKg"?auto[k]+"kg":costYen(auto[k])+unit}{k==="yieldPct"?`（${auto.yieldFrom}）`:"（マスタから）"}</span>
+    : <span style={{fontSize:11,color:"#B45309"}}>マスタに無いので入力してください</span>;
+
+  return (
+    <div className="card">
+      <h2>原価・売値計算（加工品・見込み）</h2>
+      <p style={{fontSize:12,color:"#555",marginBottom:10}}>
+        冷凍原料の代金・加工賃・包材・運賃・保管料を足して原価を出し、<strong>原価に上乗せする割合</strong>から売値を出します。
+        ここで計算しても取引や在庫は変わりません。売値を使うときは「単価マスタに登録」を押します。実際にかかった原価は「加工委託」タブで確認します。
+      </p>
+
+      <div className="grid-2">
+        <div className="form-row"><label>加工委託先 *</label>
+          <select value={processorId} onChange={e=>{setProcessorId(e.target.value); loadPlan(productId, e.target.value);}}>
+            <option value="">選択...</option>
+            {processors.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+        </div>
+        <div className="form-row"><label>完成品（加工方法・荷姿）*</label>
+          <select value={productId} onChange={e=>{setProductId(e.target.value); loadPlan(e.target.value, processorId);}}>
+            <option value="">選択...</option>
+            {feeProducts.length>0 && <optgroup label="この委託先に加工賃があるもの">
+              {feeProducts.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</optgroup>}
+            <optgroup label="その他の商品">
+              {otherProducts.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</optgroup>
+          </select>
+        </div>
+        <div className="form-row"><label>産地</label>
+          <select value={sanchi} onChange={e=>setSanchi(e.target.value)}><option>熊本</option><option>広島</option><option>その他</option></select>
+        </div>
+        <div className="form-row"><label>単価を調べる日</label><input type="date" value={date} onChange={e=>setDate(e.target.value)}/></div>
+      </div>
+      {processors.length===0 && <p style={{color:"#B45309",fontSize:12}}>取引先マスタで「加工委託先」にチェックが入った取引先がありません。</p>}
+      {savedPlan && <p style={{fontSize:11,color:"#666"}}>保存済みの条件を読み込みました（{fmtDate(savedPlan.savedAt)} 保存）</p>}
+
+      {product && <>
+        <div className="card" style={{background:"#F9FAFB",boxShadow:"none",padding:10,marginTop:8}}>
+          <strong style={{fontSize:12}}>① 原料</strong>
+          <div className="grid-2" style={{marginTop:6}}>
+            <div className="form-row"><label>原料の商品</label>
+              <select value={f.rawProductId} onChange={e=>set("rawProductId",e.target.value)}>
+                <option value="">選択...</option>
+                {products.filter(p=>p.active!==false).map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
+              </select>
+            </div>
+            <div className="form-row"><label>原料の仕入先</label>
+              <select value={f.supplierId} onChange={e=>set("supplierId",e.target.value)}>
+                <option value="">選択...</option>
+                {suppliers.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
+              </select>
+            </div>
+            <div className="form-row"><label>原料の単価（円/kg）</label>{numInput("materialPerKg")}{autoNote("materialPerKg","/kg")}</div>
+            <div className="form-row"><label>歩留まり（％）</label>{numInput("yieldPct")}{autoNote("yieldPct")}</div>
+            <div className="form-row"><label>原料の運賃（円/原料kg）</label>{numInput("rawFreightPerKg","0")}</div>
+          </div>
+        </div>
+        <div className="card" style={{background:"#F9FAFB",boxShadow:"none",padding:10,marginTop:6}}>
+          <strong style={{fontSize:12}}>② 加工とその後</strong>
+          <div className="grid-2" style={{marginTop:6}}>
+            <div className="form-row"><label>加工賃（円/完成品kg）</label>{numInput("feePerKg")}{autoNote("feePerKg","/kg")}</div>
+            <div className="form-row"><label>1{product.unit||"荷姿"}の重さ（kg）</label>{numInput("caseKg")}{autoNote("caseKg","")}</div>
+            <div className="form-row"><label>包材（円/{product.unit||"荷姿"}）</label>{numInput("packagingPerCase","0")}</div>
+            <div className="form-row"><label>完成品の運賃（円/{product.unit||"荷姿"}）</label>{numInput("outFreightPerCase","0")}</div>
+            <div className="form-row"><label>冷凍庫の保管料（円/{product.unit||"荷姿"}）</label>{numInput("storagePerCase","0")}</div>
+            <div className="form-row"><label>その他（円/{product.unit||"荷姿"}）</label>{numInput("otherPerCase","0")}</div>
+          </div>
+        </div>
+
+        <div className="flex" style={{alignItems:"center",gap:8,marginTop:10}}>
+          <label style={{fontWeight:600}}>原価に上乗せする割合</label>
+          <input type="number" min="0" step="any" value={f.markupPct} onChange={e=>set("markupPct",e.target.value)} style={{width:90,textAlign:"right"}}/>％
+        </div>
+
+        {result ? <>
+          <table style={{marginTop:10}}>
+            <thead><tr><th>項目</th><th className="text-right">円/kg</th><th className="text-right">円/{product.unit||"荷姿"}（{caseKg}kg）</th></tr></thead>
+            <tbody>
+              {result.rows.map(r=><tr key={r.label}><td>{r.label}</td><td className="text-right">{costYen(r.perKg)}</td><td className="text-right">{costYen(r.perCase)}</td></tr>)}
+              <tr style={{fontWeight:700,background:"#F3F4F6"}}><td>原価</td><td className="text-right">{costYen(result.costPerKg)}</td><td className="text-right">{costYen(result.costPerCase)}</td></tr>
+              <tr style={{fontWeight:700}}><td>売値（原価 × {(1+result.markupPct/100).toFixed(2)}）</td><td className="text-right">{costYen(result.pricePerKg)}</td><td className="text-right">{costYen(result.pricePerCase)}</td></tr>
+            </tbody>
+          </table>
+          <div className="summary-box" style={{marginTop:8}}>
+            <div className="item"><div className="lbl">売値（1{product.unit||"荷姿"}・税抜）</div><div className="val">{costYen(result.pricePerCase)}</div></div>
+            <div className="item"><div className="lbl">利益（1{product.unit||"荷姿"}）</div><div className="val">{costYen(result.profitPerCase)}</div></div>
+            <div className="item"><div className="lbl">上乗せ率（原価に対して）</div><div className="val">{result.markupPct}%</div></div>
+            <div className="item"><div className="lbl">粗利率（売値に対して）</div><div className="val">{result.marginOnSalePct!=null?result.marginOnSalePct.toFixed(1)+"%":"—"}</div></div>
+          </div>
+          <p style={{fontSize:11,color:"#666",marginTop:4}}>
+            ダッシュボードや取引の「粗利率」は売値に対する割合です。上乗せ{result.markupPct}%は、売値に対しては{result.marginOnSalePct!=null?result.marginOnSalePct.toFixed(1):"—"}%になります。
+          </p>
+          <div className="flex" style={{justifyContent:"flex-end",gap:8,marginTop:8}}>
+            <button className="btn btn-secondary" onClick={savePlan}>この条件を保存</button>
+            <button className="btn btn-primary" onClick={()=>setRegistering({customerId:"", sanchi, startDate:today(), endDate:"",
+              taxRate: product.taxRate ?? 0.08, unitPrice: result.pricePerCase})}>この売値を単価マスタに登録</button>
+          </div>
+        </> : <p style={{color:"#B45309",fontSize:12,marginTop:8}}>歩留まりと1{product.unit||"荷姿"}の重さを入れると計算できます。</p>}
+      </>}
+
+      {processorId && compareRows.length>0 && <>
+        <h3 style={{marginTop:18}}>加工方法の比べ（{(partners.find(p=>p.id===processorId)||{}).name}）</h3>
+        <p style={{fontSize:11,color:"#666"}}>
+          この委託先に加工賃がある完成品を、同じ上乗せ率で並べています。条件を保存した商品はその条件で、保存していない商品は上の入力値（包材など）で仮に計算しています。
+        </p>
+        <table>
+          <thead><tr><th>完成品</th><th className="text-right">加工賃/kg</th><th className="text-right">歩留まり</th>
+            <th className="text-right">原価/kg</th><th className="text-right">原価/荷姿</th><th className="text-right">売値/荷姿</th><th>条件</th></tr></thead>
+          <tbody>
+            {compareRows.map(({pd,saved,eff,r})=>(
+              <tr key={pd.id} style={pd.id===productId?{background:"#FFF7ED"}:undefined}>
+                <td><a href="#" onClick={e=>{e.preventDefault(); setProductId(pd.id); loadPlan(pd.id, processorId);}}>{pd.name}</a></td>
+                <td className="text-right">{costYen(costNum(eff.feePerKg))}</td>
+                <td className="text-right">{costNum(eff.yieldPct)>0?costNum(eff.yieldPct).toFixed(1)+"%":"—"}</td>
+                <td className="text-right">{r?costYen(r.costPerKg):"—"}</td>
+                <td className="text-right">{r?costYen(r.costPerCase):"—"}</td>
+                <td className="text-right">{r?costYen(r.pricePerCase):"—"}</td>
+                <td style={{fontSize:11}}>{saved?"保存済み":"仮"}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </>}
+
+      {registering && (
+        <div className="modal-bg" onClick={()=>setRegistering(null)}>
+          <div className="modal" style={{width:520}} onClick={e=>e.stopPropagation()}>
+            <h3>単価マスタに販売単価を登録</h3>
+            <p style={{fontSize:12,color:"#555"}}>{product.name}</p>
+            <div className="grid-2">
+              <div className="form-row"><label>お客様 *</label>
+                <select value={registering.customerId} onChange={e=>setRegistering({...registering,customerId:e.target.value})}>
+                  <option value="">選択...</option>
+                  {customers.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
+                </select>
+              </div>
+              <div className="form-row"><label>販売単価（1{product.unit||"荷姿"}・税抜）*</label>
+                <input type="number" min="0" value={registering.unitPrice} onChange={e=>setRegistering({...registering,unitPrice:e.target.value})}/>
+              </div>
+              <div className="form-row"><label>産地</label>
+                <select value={registering.sanchi} onChange={e=>setRegistering({...registering,sanchi:e.target.value})}><option>熊本</option><option>広島</option><option>その他</option></select>
+              </div>
+              <div className="form-row"><label>税率</label>
+                <select value={registering.taxRate} onChange={e=>setRegistering({...registering,taxRate:Number(e.target.value)})}>
+                  <option value="0.08">8% 軽減</option><option value="0.1">10% 標準</option>
+                </select>
+              </div>
+              <div className="form-row"><label>適用開始日 *</label><input type="date" value={registering.startDate} onChange={e=>setRegistering({...registering,startDate:e.target.value})}/></div>
+              <div className="form-row"><label>適用終了日（空欄＝無期限）</label><input type="date" value={registering.endDate} onChange={e=>setRegistering({...registering,endDate:e.target.value})}/></div>
+            </div>
+            <div className="flex" style={{justifyContent:"flex-end",marginTop:12,gap:8}}>
+              <button className="btn btn-secondary" onClick={()=>setRegistering(null)}>キャンセル</button>
+              <button className="btn btn-primary" onClick={()=>registerPrice(registering)}>登録する</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function ProcessingTab({data,update}){
