@@ -157,11 +157,11 @@ const INITIAL_DATA = {
   "freeeErrorLog": []
 };
 
-const SCHEMA_VERSION = 13;
+const SCHEMA_VERSION = 14;
 
 // 画面ヘッダーに出すビルド版数。改修したら必ずここを更新すること。
 // 「更新版を開けているか」をブラウザのキャッシュに惑わされず確認するための目印。
-const BUILD_LABEL = "2026-12-06 版";
+const BUILD_LABEL = "2026-12-06 版（2）";
 
 // 旧データ(v1)を新形式(v2/v3/v4/v5/v6/v7/v8)へ移行する。既存フィールドの欠損補完のみ行い、
 // 既にある値は絶対に上書きしない。v1→v8を1回のmigrateData()呼び出しで
@@ -397,6 +397,10 @@ function migrateData(raw) {
     deliveryNotePdfName: t.deliveryNotePdfName ?? null,
     deliveryNotePdfUrl: t.deliveryNotePdfUrl ?? null,
   }));
+  // v14 (2026-12-06): 取引先の納品リードタイム、加工委託の出来高kg
+  if (fromVersion < 14) d.meta.migratedAtV14 = new Date().toISOString();
+  d.partners = (d.partners || []).map(p => ({ ...p, leadTimeDays: p.leadTimeDays ?? null }));
+  d.processingOrders = (d.processingOrders || []).map(o => ({ ...o, yieldKg: o.yieldKg ?? null }));
   d.meta.schemaVersion = SCHEMA_VERSION;
   d.meta.appKey = APP_KEY;
   return d;
@@ -2411,7 +2415,7 @@ function validateTransaction(t) {
       errors.push(`明細${i+1}: 既に出荷済の数量(${it.shippedQty})を下回る数量には変更できません`);
     }
   });
-  if (!t.transactionDate) errors.push("取引日(受注日)を入力してください");
+  if (!t.transactionDate) errors.push("取引日（出荷日）を入力してください");
   const qtyOf = v => v==null || v==="" ? null : Number(v);
   const orderQty = (t.items||[]).reduce((s,it)=>s+(Number(it.qty)||0),0);
   const shipQty = qtyOf(t.shippedQty);
@@ -2517,7 +2521,7 @@ function TransactionsTab({data,update}){
       <p style={{fontSize:11,color:"#666",marginBottom:8}}>💡 取引を保存すると自動的に納品タブへ反映され、納品✓を押すと請求タブに集計されます。</p>
       <table>
         <thead><tr>
-          <th>取引No.</th><th>日付</th><th>お客様(受注)</th><th>仕入先(発注)</th><th>産地</th>
+          <th>取引No.</th><th>出荷日</th><th>お客様(受注)</th><th>仕入先(発注)</th><th>産地</th>
           <th>品目・数量</th><th>納品予定日</th>
           <th className="text-right">受注合計</th>
           <th className="text-right">発注合計</th>
@@ -2701,9 +2705,9 @@ function TransactionModal({record,data,update,onSave,onClose}){
               後の呼び出しが前の変更を消してしまう。ここで2回呼ぶと transactionDate が
               orderDate の更新に打ち消され、日付を変えても元に戻る(=遡って入力できない)。
               取引日と受注日は必ず1回のsetRで同時に書き換えること。 */}
-          <div className="form-row"><label>受注日(取引日) *</label><input type="date" value={r.transactionDate||""} onChange={e=>setR({...r, transactionDate:e.target.value, orderDate:e.target.value})} disabled={isLocked}/></div>
+          <div className="form-row"><label>取引日（出荷日） *</label><input type="date" value={r.transactionDate||""} onChange={e=>setR(autoPlannedDelivery({...r, transactionDate:e.target.value, orderDate:e.target.value}, data.partners))} disabled={isLocked}/></div>
           <div className="form-row"><label>お客様 (受注先) *</label>
-            <select value={r.customerId||""} onChange={e=>set("customerId",e.target.value)} disabled={isLocked}>
+            <select value={r.customerId||""} onChange={e=>setR(autoPlannedDelivery({...r, customerId:e.target.value}, data.partners))} disabled={isLocked}>
               <option value="">選択...</option>
               {customers.map(p=><option key={p.id} value={p.id}>{p.name} ({p.kind}){(p.suspended||p.active===false)?" [停止中]":""}</option>)}
             </select>
@@ -2756,7 +2760,7 @@ function TransactionModal({record,data,update,onSave,onClose}){
         <div className="grid-4">
           <div className="form-row"><label>出荷予定日</label><input type="date" value={r.plannedShipDate||""} onChange={e=>set("plannedShipDate",e.target.value)} disabled={isLocked}/></div>
           <div className="form-row"><label>出荷日</label><input type="date" value={r.actualShipDate||""} onChange={e=>set("actualShipDate",e.target.value)} disabled={isLocked}/></div>
-          <div className="form-row"><label>納品予定日</label><input type="date" value={r.plannedDeliveryDate||""} onChange={e=>set("plannedDeliveryDate",e.target.value)} disabled={isLocked}/></div>
+          <div className="form-row"><label>納品予定日（出荷日＋リードタイム）</label><input type="date" value={r.plannedDeliveryDate||""} onChange={e=>setR({...r, plannedDeliveryDate:e.target.value, plannedDeliveryDateAuto:false})} disabled={isLocked}/></div>
           <div className="form-row"><label>検収日</label><input type="date" value={r.inspectionDate||""} onChange={e=>set("inspectionDate",e.target.value)} disabled={isLocked}/></div>
         </div>
         <div className="grid-4">
@@ -2948,7 +2952,9 @@ function DeliveriesTab({data,update,backendConfig}){
     update(d=>{
       const before = d.transactions.find(x=>x.id===id);
       const items = (before.items||[]).map(it=>({...it, shippedQty:Number(it.qty)||0, deliveredQty:Number(it.qty)||0}));
-      const after = {...before, items, status:"delivered", deliveredDate:before.deliveredDate||today()};
+      // 納品日：納品予定日（出荷日＋リードタイム）が今日までならそれ、まだ先なら今日
+      const pdd = before.plannedDeliveryDate && String(before.plannedDeliveryDate).slice(0,10) <= today() ? String(before.plannedDeliveryDate).slice(0,10) : "";
+      const after = {...before, items, status:"delivered", deliveredDate:before.deliveredDate||pdd||today()};
       d.transactions = d.transactions.map(x=>x.id===id?after:x);
       d = addAuditLog(d, {action:"update", targetType:"transaction", targetId:id, before, after, reason:"納品✓"});
       return d;
@@ -3103,7 +3109,7 @@ function DeliveriesTab({data,update,backendConfig}){
       <p style={{fontSize:11,color:"#666",marginBottom:8}}>💡 取引タブで作成した内容が納品予定として自動的に表示されます。全量まとめてなら「納品✓」、一部だけ出荷/納品する場合は「明細ごとに入力」から出荷・納品数量を記録してください。</p>
       <table>
         <thead><tr>
-          <th>取引No.</th><th>取引日</th><th>お客様</th><th>産地</th>
+          <th>取引No.</th><th>出荷日</th><th>お客様</th><th>産地</th>
           <th>品目・数量</th><th className="text-right">金額</th><th>納品状態</th><th>納品日</th><th>納品書</th><th></th>
         </tr></thead>
         <tbody>
@@ -3744,7 +3750,7 @@ function freightBillableLinesFor(t, partner, shipments) {
         transactionId: t.id, transactionItemId: null, shipmentId: s.id, isFreight: true,
         productId: null, productName: `運賃 (${s.shipmentNo})`, unit: "式", isFreightLine: true,
         qty: 1, unitPrice: amount, amount, taxRate: 0.10,
-        transactionNo: t.transactionNo, transactionDate: t.transactionDate, sanchi: t.sanchi,
+        transactionNo: t.transactionNo, transactionDate: invoiceLineDate(t), shipDate: t.transactionDate, sanchi: t.sanchi,
       };
     });
 }
@@ -3759,6 +3765,27 @@ function sanchiRank(s) {
   return SANCHI_ORDER.length;
 }
 // 同じ産地の中は、これまでどおり取引日の古い順(同じ日なら取引No順)
+// ---- 請求書の明細に出す日付＝納品日（2026-12-06 社長決定）----
+// 納品日(実績) → 納品予定日(出荷日＋リードタイム) → 取引日(出荷日) の順に使う。
+function invoiceLineDate(t) {
+  return (t && (t.deliveredDate || t.plannedDeliveryDate || t.transactionDate)) || "";
+}
+// ---- 出荷日＋リードタイム(日数)。取引先マスタの leadTimeDays を使う ----
+function addDaysYmd(ymd, n) {
+  if (!ymd || !/^\d{4}-\d{2}-\d{2}/.test(ymd)) return "";
+  const d = new Date(ymd.slice(0,10)+"T00:00:00Z");
+  d.setUTCDate(d.getUTCDate() + Number(n||0));
+  return d.toISOString().slice(0,10);
+}
+function autoPlannedDelivery(r, partners) {
+  const c = (partners||[]).find(p=>p.id===r.customerId);
+  const lt = c && c.leadTimeDays!==undefined && c.leadTimeDays!==null && c.leadTimeDays!=="" ? Number(c.leadTimeDays) : null;
+  if (lt===null || isNaN(lt) || !r.transactionDate) return r;
+  // 手で納品予定日を入れた取引は上書きしない（自動で入れた値だけ付け直す）
+  if (r.plannedDeliveryDate && !r.plannedDeliveryDateAuto) return r;
+  return {...r, plannedDeliveryDate:addDaysYmd(r.transactionDate, lt), plannedDeliveryDateAuto:true};
+}
+
 function bySanchiThenDate(a, b) {
   const ra = sanchiRank(a.sanchi), rb = sanchiRank(b.sanchi);
   if (ra !== rb) return ra - rb;
@@ -3851,7 +3878,8 @@ function buildBillableLines(t, partner, products, shipments) {
       transactionId: t.id, transactionItemId: it.id, productId: it.productId,
       productName: p?.name||"?", unit: p?.unit||"",
       qty, unitPrice, amount, taxRate: rate,
-      transactionNo: t.transactionNo, transactionDate: t.transactionDate, sanchi: t.sanchi,
+      // transactionDate は「請求書に出す日付」。納品日にする（出荷日は shipDate に残す）
+      transactionNo: t.transactionNo, transactionDate: invoiceLineDate(t), shipDate: t.transactionDate, sanchi: t.sanchi,
     };
   });
   // 出荷ごとに入力された運賃を、明細のあとに続けて請求行として並べる
@@ -3997,12 +4025,12 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
             const fl = freshLines.find(l=>l.transactionItemId===it.id);
             if (!fl) return it;
             invoiceLineItems.push({transactionId:t.id, transactionItemId:it.id, productId:it.productId,
-              billedQty:fl.qty, unitPrice:fl.unitPrice, amount:fl.amount, taxRate:fl.taxRate});
+              billedQty:fl.qty, unitPrice:fl.unitPrice, amount:fl.amount, taxRate:fl.taxRate, lineDate:fl.transactionDate});
             return {...it, invoicedQty: Number(it.invoicedQty||0) + fl.qty};
           });
           freshLines.filter(l=>l.isFreight).forEach(fl=>{
             invoiceLineItems.push({transactionId:t.id, transactionItemId:null, shipmentId:fl.shipmentId, isFreight:true,
-              productId:null, billedQty:1, unitPrice:fl.unitPrice, amount:fl.amount, taxRate:fl.taxRate});
+              productId:null, billedQty:1, unitPrice:fl.unitPrice, amount:fl.amount, taxRate:fl.taxRate, lineDate:fl.transactionDate});
             freightShipmentIds.push(fl.shipmentId);
           });
           const newTx = {...t, items};
@@ -4320,7 +4348,7 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
         const shipment = li.isFreight ? (data.shipments||[]).find(s=>s.id===li.shipmentId) : null;
         const tx = (data.transactions||[]).find(t=>t.id===li.transactionId);
         return {
-          transactionDate: tx?.transactionDate || inv.issuedAt?.slice(0,10) || "",
+          transactionDate: li.lineDate || tx?.transactionDate || inv.issuedAt?.slice(0,10) || "",
           productName: li.isFreight ? `運賃 (${shipment?.shipmentNo||""})` : (p?.name || "(削除された商品)"),
           sanchi: tx?.sanchi || "", isFreightLine: !!li.isFreight,
           qty: li.billedQty, unit: li.isFreight ? "式" : (p?.unit||""),
@@ -4458,7 +4486,7 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
             if (!fl) return it;
             invoiceLineItems.push({
               transactionId: t.id, transactionItemId: it.id, productId: it.productId,
-              billedQty: fl.qty, unitPrice: fl.unitPrice, amount: fl.amount, taxRate: fl.taxRate,
+              billedQty: fl.qty, unitPrice: fl.unitPrice, amount: fl.amount, taxRate: fl.taxRate, lineDate: fl.transactionDate,
             });
             return {...it, invoicedQty: Number(it.invoicedQty||0) + fl.qty};
           });
@@ -4467,7 +4495,7 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
           freshLines.filter(l=>l.isFreight).forEach(fl=>{
             invoiceLineItems.push({
               transactionId: t.id, transactionItemId: null, shipmentId: fl.shipmentId, isFreight: true,
-              productId: null, billedQty: 1, unitPrice: fl.unitPrice, amount: fl.amount, taxRate: fl.taxRate,
+              productId: null, billedQty: 1, unitPrice: fl.unitPrice, amount: fl.amount, taxRate: fl.taxRate, lineDate: fl.transactionDate,
             });
             freightShipmentIds.push(fl.shipmentId);
           });
@@ -4688,7 +4716,7 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
             </div>
             {invOpen[id] && (
             <table>
-              <thead><tr><th>取引日</th><th>取引No.</th><th>産地</th><th>品目</th><th className="text-right">単価</th><th className="text-right">請求数量</th><th className="text-right">請求金額</th></tr></thead>
+              <thead><tr><th>納品日</th><th>取引No.</th><th>産地</th><th>品目</th><th className="text-right">単価</th><th className="text-right">請求数量</th><th className="text-right">請求金額</th></tr></thead>
               <tbody>
                 {g.lines.map((line,i)=><tr key={i}>
                   <td>{fmtDate(line.transactionDate)}</td>
@@ -4825,7 +4853,7 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
             <div className="item"><div className="lbl">税込合計</div><div className="val">{yen(preview.total+preview.totalTax)}</div></div>
           </div>
           <table style={{marginTop:12}}>
-            <thead><tr><th>取引日</th><th>取引No.</th><th>品目</th><th className="text-right">数量</th><th className="text-right">金額</th></tr></thead>
+            <thead><tr><th>納品日</th><th>取引No.</th><th>品目</th><th className="text-right">数量</th><th className="text-right">金額</th></tr></thead>
             <tbody>
               {preview.lines.map((line,i)=><tr key={i}>
                 <td>{fmtDate(line.transactionDate)}</td><td>{line.transactionNo}</td>
@@ -6250,6 +6278,8 @@ function PartnerModal({partner,data,update,onSave,onClose}){
             </select>
           </div>
           <div className="form-row"><label>締め日</label><input value={p.closingDay||"月末"} onChange={e=>set("closingDay",e.target.value)} placeholder="月末 または 1-31"/></div>
+          <div className="form-row"><label>納品リードタイム（出荷の何日後に着くか）</label><input type="number" min="0" value={p.leadTimeDays??""} onChange={e=>set("leadTimeDays",e.target.value===""?null:Number(e.target.value))} placeholder="例 1＝翌日着"/>
+            <small style={{color:"#888",fontSize:10}}>手入力の取引で納品予定日を自動で入れる。発注書から来る取引は発注書の5行目（翌日・中1日・月金着など）が優先</small></div>
           <div className="form-row"><label>支払月(0=当月,1=翌月)</label><input type="number" value={p.paymentMonthOffset!==undefined?p.paymentMonthOffset:1} onChange={e=>set("paymentMonthOffset",Number(e.target.value))}/></div>
           <div className="form-row"><label>支払日</label><input value={p.paymentDay||"月末"} onChange={e=>set("paymentDay",e.target.value)} placeholder="月末 または 1-31"/></div>
         </div>
@@ -7323,8 +7353,65 @@ function lineWeightKg(line, products) {
 // 重量ベースで計算するため、原料と完成品の荷姿(kg袋/10kgカートン)が違っても正しく出る。
 function processingYield(order, products) {
   const inputKg  = (order.inputs ||[]).reduce((s,l)=>s+lineWeightKg(l,products),0);
-  const outputKg = (order.outputs||[]).reduce((s,l)=>s+lineWeightKg(l,products),0);
-  return {inputKg, outputKg, yieldRate: inputKg>0 ? outputKg/inputKg : null};
+  const productsKg = (order.outputs||[]).reduce((s,l)=>s+lineWeightKg(l,products),0);
+  // 出来高kg（委託先から報告された、できた量）が入っていればそれを使う。無ければ完成品の数量×重さ。（2026-12-06）
+  const yk = Number(order.yieldKg||0);
+  const outputKg = yk>0 ? yk : productsKg;
+  return {inputKg, outputKg, productsKg, yieldRate: inputKg>0 && outputKg>0 ? outputKg/inputKg : null};
+}
+
+// ---- 加工分の行き先（トレーサビリティ）: 古い加工分から順に、売れた分を自動で割り当てる（2026-12-06）----
+// 保存はしない。毎回、加工委託の完成品と取引の明細から計算し直す（数量を現在値で持たない原則）。
+//   ・完成品ごとに、加工が終わった日（完成日→予定日→依頼日）の古い順に並べる
+//   ・同じ商品の販売（取消を除く取引の明細）を出荷日の古い順に、できた日がその出荷日以前の加工分から割り当てる
+//   ・どの加工分にも当てられない販売は「加工記録なし」（アプリに加工委託が無い頃の在庫など）
+function processingTrace(data) {
+  const outProducts = {};
+  const supply = [];
+  (data.processingOrders||[]).forEach(o=>{
+    if (o.status==="cancelled" || o.cancelled) return;
+    const day = String(o.completedDate || o.plannedDate || o.orderDate || "").slice(0,10);
+    (o.outputs||[]).forEach(l=>{
+      const q = Number(l.qty||0);
+      if (!l.productId || q<=0) return;
+      outProducts[l.productId] = true;
+      supply.push({orderId:o.id, processingNo:o.processingNo||"", lineId:l.id, productId:l.productId, day, qty:q, left:q});
+    });
+  });
+  supply.sort((a,b)=> a.day<b.day?-1 : a.day>b.day?1 : String(a.processingNo).localeCompare(String(b.processingNo)));
+  const sales = [];
+  (data.transactions||[]).forEach(t=>{
+    if (t.status==="cancelled") return;
+    (t.items||[]).forEach(it=>{
+      if (!outProducts[it.productId]) return;
+      const q = Number(it.qty||0) - Number(it.cancelledQty||0) - Number(it.returnedQty||0);
+      if (q<=0) return;
+      sales.push({txId:t.id, transactionNo:t.transactionNo, customerId:t.customerId, productId:it.productId,
+        day:String(t.transactionDate||"").slice(0,10), qty:q});
+    });
+  });
+  sales.sort((a,b)=> a.day<b.day?-1 : a.day>b.day?1 : String(a.transactionNo).localeCompare(String(b.transactionNo)));
+  const allocations = [], unassigned = [];
+  sales.forEach(sl=>{
+    let need = sl.qty;
+    for (const sp of supply) {
+      if (need<=0) break;
+      if (sp.productId!==sl.productId || sp.left<=0 || sp.day>sl.day) continue;
+      const take = Math.min(need, sp.left);
+      sp.left -= take; need -= take;
+      allocations.push({orderId:sp.orderId, lineId:sp.lineId, productId:sl.productId, txId:sl.txId,
+        transactionNo:sl.transactionNo, customerId:sl.customerId, day:sl.day, qty:take});
+    }
+    if (need>0) unassigned.push({...sl, qty:need});
+  });
+  const byOrder = {};
+  supply.forEach(sp=>{
+    const b = byOrder[sp.orderId] = byOrder[sp.orderId] || {made:0, sold:0, left:0, lines:[]};
+    b.made += sp.qty; b.left += sp.left; b.sold += sp.qty - sp.left;
+    b.lines.push({lineId:sp.lineId, productId:sp.productId, made:sp.qty, left:sp.left,
+      sales:allocations.filter(a=>a.lineId===sp.lineId && a.orderId===sp.orderId)});
+  });
+  return {byOrder, allocations, unassigned};
 }
 
 // ---- 加工賃単価(円/kg)を単価マスタから引く。手入力があればそちらを優先する。----
@@ -7353,9 +7440,9 @@ function processingCosts(order, data) {
   const packagingCost = Number(order.packagingCost||0);
   const otherCost     = Number(order.otherCost||0);
   const totalCost = materialCost + processingFee + packagingCost + otherCost;
-  const {outputKg, inputKg, yieldRate} = processingYield(order, products);
+  const {outputKg, inputKg, yieldRate, productsKg} = processingYield(order, products);
   return {materialCost, processingFee, feeDetail, packagingCost, otherCost,
-          totalCost, inputKg, outputKg, yieldRate,
+          totalCost, inputKg, outputKg, productsKg, yieldRate,
           unitCostPerKg: outputKg>0 ? totalCost/outputKg : null};
 }
 
@@ -7742,17 +7829,19 @@ function ProcessingTab({data,update}){
     return txt.includes(search.toLowerCase());
   });
 
+  const trace = processingTrace(data); // 加工分の行き先（毎回計算し直す）
   // ---- 全体サマリー(取消を除く) ----
   const summary = useMemo(()=>{
-    let inputKg=0, outputKg=0, fee=0, cost=0, done=0;
+    let inputKg=0, outputKg=0, fee=0, cost=0, done=0, yIn=0;
     orders.forEach(o=>{
       if (o.status==="cancelled" || o.cancelled) return;
       const c = processingCosts(o, data);
       inputKg += c.inputKg; outputKg += c.outputKg; fee += c.processingFee; cost += c.totalCost;
+      if (c.outputKg>0) yIn += c.inputKg; // 平均歩留まりは、出来高が入っている加工分だけで出す
       if (o.status==="completed") done++;
     });
     return {inputKg, outputKg, fee, cost, done,
-            yieldRate: inputKg>0 ? outputKg/inputKg : null};
+            yieldRate: yIn>0 ? outputKg/yIn : null};
   },[data]);
 
   const save = (o) => {
@@ -7890,12 +7979,12 @@ function ProcessingTab({data,update}){
       <table>
         <thead><tr>
           <th>番号</th><th>委託先</th><th>依頼日</th><th>状態</th>
-          <th className="text-right">原料kg</th><th className="text-right">完成品kg</th>
+          <th className="text-right">原料kg</th><th className="text-right">出来高kg</th>
           <th className="text-right">歩留まり</th><th className="text-right">加工賃</th>
-          <th className="text-right">製品原価</th><th></th>
+          <th className="text-right">製品原価</th><th>売れた先（古い加工分から自動）</th><th></th>
         </tr></thead>
         <tbody>
-          {filtered.length===0 && <tr><td colSpan={10} className="text-center" style={{color:"#888",padding:16}}>該当する加工委託がありません</td></tr>}
+          {filtered.length===0 && <tr><td colSpan={11} className="text-center" style={{color:"#888",padding:16}}>該当する加工委託がありません</td></tr>}
           {filtered.map(o=>{
             const proc = (data.partners||[]).find(p=>p.id===o.processorId);
             const c = processingCosts(o, data);
@@ -7911,6 +8000,15 @@ function ProcessingTab({data,update}){
               <td className={"text-right "+(low?"loss":"profit")}>{c.yieldRate!=null?(c.yieldRate*100).toFixed(1)+"%":"-"}</td>
               <td className="text-right price">{yen(Math.round(c.processingFee))}</td>
               <td className="text-right">{c.unitCostPerKg!=null?"¥"+Math.round(c.unitCostPerKg).toLocaleString()+"/kg":"-"}</td>
+              <td style={{fontSize:11,lineHeight:1.5}}>{(()=>{
+                const b = trace.byOrder[o.id];
+                if (!b) return <span style={{color:"#aaa"}}>完成品が未入力</span>;
+                const byCust = {};
+                b.lines.forEach(ln=>ln.sales.forEach(a=>{ byCust[a.customerId]=(byCust[a.customerId]||0)+a.qty; }));
+                const names = Object.keys(byCust).map(id=>`${((data.partners||[]).find(p=>p.id===id)||{}).name||"?"} ${byCust[id]}`);
+                return <>{names.length?names.join("・"):<span style={{color:"#aaa"}}>まだ売れていない</span>}
+                  <div style={{color:"#888"}}>できた {b.made}／売れた {b.sold}／残り {b.left}</div></>;
+              })()}</td>
               <td style={{whiteSpace:"nowrap"}}>
                 <button className="btn btn-secondary btn-sm" onClick={()=>setEditing({...o})}>{st==="completed"||st==="cancelled"?"表示":"編集"}</button>
                 {st!=="completed" && st!=="cancelled" &&
@@ -7925,6 +8023,16 @@ function ProcessingTab({data,update}){
     </div>
 
     <ProcessingFeeSection data={data}/>
+    {trace.unassigned.length>0 && <div className="card">
+      <h2>加工記録に当てられなかった販売（{trace.unassigned.length}件）</h2>
+      <p style={{fontSize:11,color:"#666"}}>冷凍品などの販売のうち、その日までにできた加工分が見つからなかったものです。アプリに加工委託が無い頃の在庫や、完成品の入れ忘れのときに出ます。</p>
+      <table><thead><tr><th>出荷日</th><th>取引No.</th><th>お客様</th><th>商品</th><th className="text-right">数量</th></tr></thead>
+        <tbody>{trace.unassigned.slice(0,100).map((u,i)=><tr key={i}>
+          <td>{fmtDate(u.day)}</td><td>{u.transactionNo}</td>
+          <td>{((data.partners||[]).find(p=>p.id===u.customerId)||{}).name||"?"}</td>
+          <td>{((data.products||[]).find(p=>p.id===u.productId)||{}).name||"?"}</td>
+          <td className="text-right">{u.qty}</td></tr>)}</tbody></table>
+    </div>}
     {editing && <ProcessingModal order={editing} data={data} onSave={save} onClose={()=>setEditing(null)}/>}
   </>);
 }
@@ -8070,6 +8178,18 @@ function ProcessingModal({order,data,onSave,onClose}){
           })}
         </div>
 
+        {/* ---- 出来高（委託先から報告された、できた量）---- */}
+        <div className="grid-3" style={{marginTop:10}}>
+          <div className="form-row"><label>出来高 kg（委託先から報告された、できた量）</label>
+            <input type="number" step="0.1" value={o.yieldKg??""} onChange={e=>set("yieldKg", e.target.value===""?null:Number(e.target.value))} disabled={locked} placeholder="例 820"/></div>
+          <div className="form-row"><label>歩留まり（出来高 ÷ 原料）</label>
+            <input readOnly value={c.yieldRate!=null?(c.yieldRate*100).toFixed(1)+"%":"—"} style={{background:"#F5F7FA"}}/></div>
+          <div className="form-row"><label>完成品の数量から出した重さ</label>
+            <input readOnly value={c.productsKg?Math.round(c.productsKg).toLocaleString()+"kg":"—"} style={{background:"#F5F7FA"}}/>
+            {Number(o.yieldKg||0)>0 && c.productsKg>0 && Math.abs(c.productsKg-Number(o.yieldKg))>Number(o.yieldKg)*0.02 &&
+              <small style={{color:"#B45309",fontSize:10}}>出来高kgと完成品の重さが2%以上違います。どちらかの入れ間違いがないか確認してください</small>}</div>
+        </div>
+
         {/* ---- 完成品 ---- */}
         <div style={{marginTop:14}}>
           <div className="flex-between" style={{marginBottom:6}}>
@@ -8118,11 +8238,28 @@ function ProcessingModal({order,data,onSave,onClose}){
 
         <div className="summary-box" style={{gridTemplateColumns:"repeat(5,1fr)"}}>
           <div className="item"><div className="lbl">投入原料</div><div className="val">{Math.round(c.inputKg).toLocaleString()}kg</div></div>
-          <div className="item"><div className="lbl">完成品</div><div className="val">{Math.round(c.outputKg).toLocaleString()}kg</div></div>
+          <div className="item"><div className="lbl">出来高</div><div className="val">{Math.round(c.outputKg).toLocaleString()}kg</div></div>
           <div className="item"><div className="lbl">歩留まり</div><div className="val">{c.yieldRate!=null?(c.yieldRate*100).toFixed(1)+"%":"—"}</div></div>
           <div className="item"><div className="lbl">総原価</div><div className="val">{yen(Math.round(c.totalCost))}</div></div>
           <div className="item"><div className="lbl">製品原価</div><div className="val">{c.unitCostPerKg!=null?"¥"+Math.round(c.unitCostPerKg).toLocaleString():"—"}<span style={{fontSize:10}}>/kg</span></div></div>
         </div>
+        {(()=>{
+          const b = processingTrace(data).byOrder[o.id];
+          if (!b) return null;
+          return <div style={{marginTop:12}}>
+            <strong>③ この加工分の行き先（古い加工分から順に自動で割り当て）</strong>
+            <table style={{marginTop:4}}><thead><tr><th>完成品</th><th className="text-right">できた数</th><th>出荷日</th><th>お客様</th><th>取引No.</th><th className="text-right">数</th><th className="text-right">残り</th></tr></thead>
+              <tbody>{b.lines.map(ln=>{
+                const pn = ((data.products||[]).find(p=>p.id===ln.productId)||{}).name||"?";
+                if (!ln.sales.length) return <tr key={ln.lineId}><td>{pn}</td><td className="text-right">{ln.made}</td><td colSpan={4} style={{color:"#aaa"}}>まだ売れていない</td><td className="text-right">{ln.left}</td></tr>;
+                return ln.sales.map((a,k)=><tr key={ln.lineId+"-"+k}>
+                  <td>{k===0?pn:""}</td><td className="text-right">{k===0?ln.made:""}</td>
+                  <td>{fmtDate(a.day)}</td><td>{((data.partners||[]).find(p=>p.id===a.customerId)||{}).name||"?"}</td>
+                  <td>{a.transactionNo}</td><td className="text-right">{a.qty}</td>
+                  <td className="text-right">{k===ln.sales.length-1?ln.left:""}</td></tr>);
+              })}</tbody></table>
+          </div>;
+        })()}
         <div style={{fontSize:11,color:"#666",marginTop:6}}>
           内訳： 原料 {yen(Math.round(c.materialCost))} ／ 加工賃 {yen(Math.round(c.processingFee))} ／
           包材 {yen(Math.round(c.packagingCost))} ／ その他 {yen(Math.round(c.otherCost))}
