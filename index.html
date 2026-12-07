@@ -157,11 +157,11 @@ const INITIAL_DATA = {
   "freeeErrorLog": []
 };
 
-const SCHEMA_VERSION = 16;
+const SCHEMA_VERSION = 17;
 
 // 画面ヘッダーに出すビルド版数。改修したら必ずここを更新すること。
 // 「更新版を開けているか」をブラウザのキャッシュに惑わされず確認するための目印。
-const BUILD_LABEL = "2026-12-07 版（7）";
+const BUILD_LABEL = "2026-12-07 版（8）";
 
 // 旧データ(v1)を新形式(v2/v3/v4/v5/v6/v7/v8)へ移行する。既存フィールドの欠損補完のみ行い、
 // 既にある値は絶対に上書きしない。v1→v8を1回のmigrateData()呼び出しで
@@ -407,6 +407,9 @@ function migrateData(raw) {
   // v16 (2026-12-07): 仕入(purchases)を追加。発注書の仕入シートから共有DBのGASが作る。アプリでは見るだけ
   if (fromVersion < 16) d.meta.migratedAtV16 = new Date().toISOString();
   d.purchases = (d.purchases || []).map(x => ({ ...x, processingOrderId: x.processingOrderId ?? null, transactionId: x.transactionId ?? null, payMonth: x.payMonth ?? "" }));
+  // v17 (2026-12-07): 請求書の調整行（赤伝・値引など）を共有データベースに保存する。前はパソコンごとの保存だった
+  if (fromVersion < 17) d.meta.migratedAtV17 = new Date().toISOString();
+  d.invoiceAdjustments = (d.invoiceAdjustments || []).map(a => ({ ...a, status: a.status ?? "pending", invoiceId: a.invoiceId ?? null, invoiceNo: a.invoiceNo ?? null, removedAt: a.removedAt ?? null }));
   d.meta.schemaVersion = SCHEMA_VERSION;
   d.meta.appKey = APP_KEY;
   return d;
@@ -702,6 +705,9 @@ const AUDIT_ACTION_LABELS = {
   purchase_create: "仕入 記録",
   purchase_update: "仕入 修正",
   purchase_cancel: "仕入 取消",
+  // ---- 請求の調整行(2026-12-07) ----
+  invoice_adjust_add: "請求の調整行 追加",
+  invoice_adjust_remove: "請求の調整行 削除",
 };
 const AUDIT_TARGET_TYPE_LABELS = {
   transaction: "取引",
@@ -722,6 +728,7 @@ const AUDIT_TARGET_TYPE_LABELS = {
   payment: "入金",
   processingOrder: "加工委託",
   purchase: "仕入",
+  invoiceAdjustment: "請求の調整行",
 };
 
 function itemSummary(items, products) {
@@ -1351,12 +1358,12 @@ const BACKEND_CONFIG_KEY = "backend_config_kakou_v3";  // 肥料農薬アプリ�
 // ⚠️ invoices(請求書)がこの一覧から漏れていると、発行した請求書が共有DBへ送られず、
 //    30秒ごとの取り込みでローカルの請求書が空で上書きされて消える(取引側の請求済みだけが残る)。
 //    請求書は入金消込の相手でもあるので、必ず同期対象に含めること。
-const BACKEND_ENTITIES = ["products","partners","prices","freightRates","transactions","quotations","deliveryDestinations","shipments","invoices","documents","warehouses","inventoryMovements","lots","allocations","payments","processingOrders","purchases","auditLog"];
+const BACKEND_ENTITIES = ["products","partners","prices","freightRates","transactions","quotations","deliveryDestinations","shipments","invoices","documents","warehouses","inventoryMovements","lots","allocations","payments","processingOrders","purchases","invoiceAdjustments","auditLog"];
 const BACKEND_ENTITY_LABELS = {
   products:"商品", partners:"取引先", prices:"単価", transactions:"取引",
   quotations:"見積", deliveryDestinations:"納品先", shipments:"出荷", documents:"帳票", freightRates:"運賃", invoices:"請求書",
   warehouses:"倉庫", inventoryMovements:"入出庫履歴", lots:"ロット", allocations:"在庫引当",
-  payments:"入金", processingOrders:"加工委託", purchases:"仕入", auditLog:"操作履歴",
+  payments:"入金", processingOrders:"加工委託", purchases:"仕入", invoiceAdjustments:"請求の調整行", auditLog:"操作履歴",
 };
 function loadBackendConfig(){
   try {
@@ -1860,6 +1867,8 @@ function App(){
     // 取得中にローカル編集(update呼び出し)が発生していた場合、その変更を消さないよう今回の反映は見送る(次回のpullに譲る)
     if (updateSeqRef.current !== seqBefore) return false;
     if (document.querySelector(".modal-bg")) return false;
+    // GASを貼り替える前は invoiceAdjustments が返ってこない。そのときは手元の調整行を残す
+    if (!Array.isArray(remote.invoiceAdjustments)) remote.invoiceAdjustments = data.invoiceAdjustments || [];
     const migrated = migrateData(remote);
     saveData(migrated);
     setData(migrated);
@@ -3938,15 +3947,52 @@ function buildBillableLines(t, partner, products, shipments) {
 function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
   const [issuingPdf,setIssuingPdf] = useState(false); // PDF発行の二重クリック防止
   const [invOpen,setInvOpen] = useState({}); // 明細を開いている取引先(画面を開き直すと全部閉じた状態に戻る)
-  // 調整行（赤伝・値引など）。キーは「対象月|お客様ID」。発行するまではこのパソコンにだけ保存する（共有DBへは送らない）。
-  // 発行すると請求書の明細(items)に isAdjustment の行として残り、このメモからは消える。
-  const ADJ_KEY = "kawakami_kakou_v3_invoiceAdjustments";
-  const [adjMap,setAdjMap] = useState(()=>{ try { return JSON.parse(localStorage.getItem(ADJ_KEY)||"{}")||{}; } catch(e) { return {}; } });
-  useEffect(()=>{ try { localStorage.setItem(ADJ_KEY, JSON.stringify(adjMap)); } catch(e) {} }, [adjMap]);
+  // 調整行（赤伝・値引など）。2026-12-07 版8から共有データベース(data.invoiceAdjustments)に保存し、どのパソコンでも見える。
+  // status: pending=発行待ち / invoiced=請求書に載せた(invoiceIdあり) / removed=消した。行は消さずに残す(記録のため)。
+  // 請求書を取消すと、その請求書に載せた調整行は pending に戻り、出し直しの請求書にまた載る。
   const [adjForm,setAdjForm] = useState(null); // {customerId, date, description, qty, unit, unitPrice, taxRate}
-  const adjKey = (cid, month) => (month||selectedMonth)+"|"+cid;
-  const clearAdj = (cid, month) => setAdjMap(m=>{ const n = {...m}; delete n[adjKey(cid, month)]; return n; });
-  const removeAdj = (cid, adjId) => setAdjMap(m=>({...m, [adjKey(cid)]: (m[adjKey(cid)]||[]).filter(a=>a.id!==adjId)}));
+  const adjsFor = (cid, month) => (data.invoiceAdjustments||[]).filter(a =>
+    a.status==="pending" && a.customerId===cid && a.targetMonth===(month||selectedMonth))
+    .sort((a,b)=>String(a.createdAt||"").localeCompare(String(b.createdAt||"")));
+  // 版7までの「このパソコンだけの調整行」が残っていたら、共有データベースへ移す(1回だけ)
+  useEffect(()=>{
+    const OLD_KEY = "kawakami_kakou_v3_invoiceAdjustments";
+    let old = {};
+    try { old = JSON.parse(localStorage.getItem(OLD_KEY)||"{}")||{}; } catch(e) {}
+    const recs = [];
+    Object.keys(old).forEach(k => {
+      const [month, cid] = k.split("|");
+      (old[k]||[]).forEach(a => recs.push({ id:a.id||newId("adj"), targetMonth:month, customerId:cid, date:a.date||"",
+        description:String(a.description||""), qty:Number(a.qty)||0, unit:a.unit||"", unitPrice:Number(a.unitPrice)||0,
+        taxRate: Number(a.taxRate)===0.08 ? 0.08 : 0.10, status:"pending", invoiceId:null, invoiceNo:null,
+        createdAt:new Date().toISOString(), createdBy:"", removedAt:null }));
+    });
+    try { localStorage.removeItem(OLD_KEY); } catch(e) {}
+    if (!recs.length) return;
+    update(d=>{
+      const have = new Set((d.invoiceAdjustments||[]).map(a=>a.id));
+      d.invoiceAdjustments = [...(d.invoiceAdjustments||[]), ...recs.filter(r=>!have.has(r.id))];
+      return d;
+    });
+  }, []);
+  const removeAdj = (cid, adjId) => {
+    const a = (data.invoiceAdjustments||[]).find(x=>x.id===adjId);
+    if (!a) return;
+    if (!confirm(`この調整行を消しますか？\n\n${a.description}　${yen(Math.round(Number(a.qty||0)*Number(a.unitPrice||0)))}`)) return;
+    update(d=>{
+      const cur = (d.invoiceAdjustments||[]).find(x=>x.id===adjId);
+      if (!cur || cur.status!=="pending") return d; // 別のパソコンで発行・削除済み
+      const after = {...cur, status:"removed", removedAt:new Date().toISOString()};
+      d.invoiceAdjustments = d.invoiceAdjustments.map(x=>x.id===adjId?after:x);
+      return addAuditLog(d, {action:"invoice_adjust_remove", targetType:"invoiceAdjustment", targetId:adjId, before:cur, after});
+    });
+  };
+  // 発行した請求書に載せた調整行に、請求書の印を付ける(update の中で呼ぶ)
+  const markAdjInvoiced = (d, lines, invoiceId, invoiceNo) => {
+    const ids = new Set(lines.filter(l=>l.isAdjustment).map(l=>l.adjustmentId));
+    if (!ids.size) return;
+    d.invoiceAdjustments = (d.invoiceAdjustments||[]).map(a => ids.has(a.id) ? {...a, status:"invoiced", invoiceId, invoiceNo} : a);
+  };
   const saveAdj = () => {
     const f = adjForm; if (!f) return;
     const qty = Number(String(f.qty).replace(/[,\s]/g,""));
@@ -3956,9 +4002,11 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
     if (!qty || isNaN(qty)) miss.push("数量（0以外の数字）");
     if (String(f.unitPrice).trim()==="" || isNaN(price)) miss.push("単価（減らすときはマイナス。例：-2680）");
     if (miss.length) { alert("次を入れてください。\n・"+miss.join("\n・")); return; }
-    const k = adjKey(f.customerId);
-    setAdjMap(m=>({...m, [k]: [...(m[k]||[]), {id:newId("adj"), date:f.date||"", description:String(f.description).trim(),
-      qty, unit:String(f.unit||"").trim(), unitPrice:price, taxRate: Number(f.taxRate)===0.08 ? 0.08 : 0.10}]}));
+    const rec = {id:newId("adj"), targetMonth:selectedMonth, customerId:f.customerId, date:f.date||"", description:String(f.description).trim(),
+      qty, unit:String(f.unit||"").trim(), unitPrice:price, taxRate: Number(f.taxRate)===0.08 ? 0.08 : 0.10,
+      status:"pending", invoiceId:null, invoiceNo:null, createdAt:new Date().toISOString(), createdBy: data.meta?.currentUserName||"", removedAt:null};
+    update(d=>{ d.invoiceAdjustments = [...(d.invoiceAdjustments||[]), rec]; return d; },
+      {action:"invoice_adjust_add", targetType:"invoiceAdjustment", targetId:rec.id, before:null, after:rec});
     setAdjForm(null);
   };
   const [selectedMonth,setSelectedMonth] = useState(new Date().toISOString().slice(0,7));
@@ -4010,7 +4058,7 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
   // 調整行（赤伝・値引など）を、そのお客様の明細の最後に足す。合計・消費税にも入る。
   // 請求対象の明細が1つも無いお客様には足さない（調整行だけの請求書は作らない）。
   Object.keys(byCust).forEach(id => {
-    (adjMap[adjKey(id)]||[]).forEach(a => {
+    adjsFor(id).forEach(a => {
       const line = adjustmentLine(a);
       byCust[id].lines.push(line);
       byCust[id].total += line.amount;
@@ -4130,6 +4178,7 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
             freightShipmentIds.includes(s.id) ? {...s, freightInvoicedAt: now} : s);
         }
         g.lines.filter(l=>l.isAdjustment).forEach(l=>invoiceLineItems.push(adjustmentInvoiceItem(l)));
+        markAdjInvoiced(d, g.lines, invoiceId, invoiceNo);
         const txIds = [...new Set(invoiceLineItems.map(l=>l.transactionId).filter(Boolean))];
         d.invoices = d.invoices || [];
         const original = d.invoices.filter(i=>i.status==="cancelled" && i.txIds.some(id=>txIds.includes(id)))
@@ -4152,7 +4201,6 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
           after:{invoiceNo, customerId, txIds, total, issueMethod:"pdf", pdfUrl:saved.url}});
         return d;
       }, null, {waitForSync:true}).then(warnIfInvoiceNotSynced);
-      clearAdj(customerId, selectedMonth);
       if (confirm(`請求書PDFを保存しました。\n\n請求No: ${invoiceNo}\nファイル: ${saved.name}\n保存先: 請求書PDF / ${saved.folder}\n\nドライブで開きますか？`)) {
         window.open(saved.url, "_blank");
       }
@@ -4601,6 +4649,7 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
             freightShipmentIds.includes(s.id) ? {...s, freightInvoicedAt: now} : s);
         }
         target.lines.filter(l=>l.isAdjustment).forEach(l=>invoiceLineItems.push(adjustmentInvoiceItem(l)));
+        markAdjInvoiced(d, target.lines, invoiceId, invoiceNo);
         const txIds = [...new Set(invoiceLineItems.map(l=>l.transactionId).filter(Boolean))];
         d.invoices = d.invoices || [];
         // 取消済のいずれかの請求と対象取引が重複する場合は「再発行」として元請求に紐づける
@@ -4619,7 +4668,6 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
         d = addAuditLog(d, {action:"invoice_issue", targetType:"invoice", targetId:invoiceId, before:null, after:{invoiceNo, customerId:target.customerId, txIds, total}});
         return d;
       }, null, {waitForSync:true}).then(warnIfInvoiceNotSynced);
-      clearAdj(target.customerId, target.month);
       alert((freeeReused
         ? "この請求Noはfreeeに作成済みだったので、作成済みの請求書を記録しました（二重には作っていません）。"
         : "freeeに請求書を作成しました。")
@@ -4686,6 +4734,18 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
         // これをしないと、取消したのに運賃だけ二度と請求できなくなる。
         (d.shipments||[]).forEach(s=>{ if (affected.has(s.transactionId)) affected.add(s.transactionId); });
         reconcileInvoicedQty(d, affected);
+      }
+      // 2026-12-07: この請求書に載せた調整行（赤伝・値引など）を「発行待ち」に戻す。出し直しの請求書にまた載る
+      const usedAdj = (d.invoiceAdjustments||[]).filter(a=>a.invoiceId===current.id);
+      if (usedAdj.length) {
+        d.invoiceAdjustments = d.invoiceAdjustments.map(a => a.invoiceId===current.id ? {...a, status:"pending", invoiceId:null, invoiceNo:null} : a);
+      } else {
+        const adjItems = (current.items||[]).filter(it=>it.isAdjustment);
+        if (adjItems.length) d.invoiceAdjustments = [...(d.invoiceAdjustments||[]), ...adjItems.map(it=>({
+          id:newId("adj"), targetMonth:current.targetMonth, customerId:current.customerId, date:it.lineDate||"",
+          description:String(it.productName||"調整"), qty:Number(it.billedQty)||0, unit:it.unit||"", unitPrice:Number(it.unitPrice)||0,
+          taxRate: Number(it.taxRate)===0.08 ? 0.08 : 0.10, status:"pending", invoiceId:null, invoiceNo:null,
+          createdAt:new Date().toISOString(), createdBy:"(取消した "+(current.invoiceNo||"")+" から)", removedAt:null }))];
       }
       d = addAuditLog(d, {action:"invoice_cancel", targetType:"invoice", targetId:current.id, before, after, reason});
       return d;
@@ -4828,7 +4888,7 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
               <div style={{marginTop:8,padding:10,background:"#FFF5F5",border:"1px solid #F5C2C2",borderRadius:4}}>
                 <div style={{fontSize:12,marginBottom:6}}>
                   <strong>調整行を足す（赤伝・返品・値引など）</strong>　減らすときは単価をマイナスにします（例：-2680）。
-                  この行は請求書・freeeの明細の最後に載ります。取引の数量・請求済みの数量は変わりません。発行するまではこのパソコンだけに残ります。
+                  この行は請求書・freeeの明細の最後に載ります。取引の数量・請求済みの数量は変わりません。入れた行は共有データベースに保存され、ほかのパソコンでも見えます。請求書を取消すと、この行は発行待ちに戻ります。
                 </div>
                 <div className="flex" style={{gap:6,alignItems:"flex-end",flexWrap:"wrap"}}>
                   <label style={{fontSize:11}}>日付（空欄可）<input type="date" value={adjForm.date} onChange={e=>setAdjForm({...adjForm,date:e.target.value})} style={{width:140}}/></label>
@@ -8551,6 +8611,11 @@ function resolveAuditTargetName(data, targetType, targetId) {
         const prod = find(data.products, p=>p.id===rec.productId);
         label = `${rec.lotNo} / ${prod?.name||""}`;
       }
+      break;
+    }
+    case "invoiceAdjustment": {
+      rec = find(data.invoiceAdjustments, a=>a.id===targetId);
+      if (rec) label = `${rec.targetMonth||""} / ${(find(data.partners, p=>p.id===rec.customerId)||{}).name||""} / ${rec.description||""} / ${yen(Math.round(Number(rec.qty||0)*Number(rec.unitPrice||0)))}`;
       break;
     }
     case "purchase": {
