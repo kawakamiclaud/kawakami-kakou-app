@@ -157,11 +157,11 @@ const INITIAL_DATA = {
   "freeeErrorLog": []
 };
 
-const SCHEMA_VERSION = 15;
+const SCHEMA_VERSION = 16;
 
 // 画面ヘッダーに出すビルド版数。改修したら必ずここを更新すること。
 // 「更新版を開けているか」をブラウザのキャッシュに惑わされず確認するための目印。
-const BUILD_LABEL = "2026-12-07 版（2）";
+const BUILD_LABEL = "2026-12-07 版（3）";
 
 // 旧データ(v1)を新形式(v2/v3/v4/v5/v6/v7/v8)へ移行する。既存フィールドの欠損補完のみ行い、
 // 既にある値は絶対に上書きしない。v1→v8を1回のmigrateData()呼び出しで
@@ -404,6 +404,9 @@ function migrateData(raw) {
   // v15 (2026-12-07): freeeの請求書番号と請求書画面のURLを請求書に残す（一覧からfreeeへ飛ぶため）
   if (fromVersion < 15) d.meta.migratedAtV15 = new Date().toISOString();
   d.invoices = (d.invoices || []).map(i => ({ ...i, freeeInvoiceNumber: i.freeeInvoiceNumber ?? null, freeeReportUrl: i.freeeReportUrl ?? null }));
+  // v16 (2026-12-07): 仕入(purchases)を追加。発注書の仕入シートから共有DBのGASが作る。アプリでは見るだけ
+  if (fromVersion < 16) d.meta.migratedAtV16 = new Date().toISOString();
+  d.purchases = (d.purchases || []).map(x => ({ ...x, processingOrderId: x.processingOrderId ?? null, transactionId: x.transactionId ?? null, payMonth: x.payMonth ?? "" }));
   d.meta.schemaVersion = SCHEMA_VERSION;
   d.meta.appKey = APP_KEY;
   return d;
@@ -695,6 +698,10 @@ const AUDIT_ACTION_LABELS = {
   processing_update: "加工委託 更新",
   processing_complete: "加工完了(在庫反映)",
   processing_cancel: "加工委託 取消",
+  // ---- 仕入(2026-12-07): 発注書の仕入シートからGASが記録 ----
+  purchase_create: "仕入 記録",
+  purchase_update: "仕入 修正",
+  purchase_cancel: "仕入 取消",
 };
 const AUDIT_TARGET_TYPE_LABELS = {
   transaction: "取引",
@@ -714,6 +721,7 @@ const AUDIT_TARGET_TYPE_LABELS = {
   allocation: "在庫引当",
   payment: "入金",
   processingOrder: "加工委託",
+  purchase: "仕入",
 };
 
 function itemSummary(items, products) {
@@ -1329,12 +1337,12 @@ const BACKEND_CONFIG_KEY = "backend_config_kakou_v3";  // 肥料農薬アプリ�
 // ⚠️ invoices(請求書)がこの一覧から漏れていると、発行した請求書が共有DBへ送られず、
 //    30秒ごとの取り込みでローカルの請求書が空で上書きされて消える(取引側の請求済みだけが残る)。
 //    請求書は入金消込の相手でもあるので、必ず同期対象に含めること。
-const BACKEND_ENTITIES = ["products","partners","prices","freightRates","transactions","quotations","deliveryDestinations","shipments","invoices","documents","warehouses","inventoryMovements","lots","allocations","payments","processingOrders","auditLog"];
+const BACKEND_ENTITIES = ["products","partners","prices","freightRates","transactions","quotations","deliveryDestinations","shipments","invoices","documents","warehouses","inventoryMovements","lots","allocations","payments","processingOrders","purchases","auditLog"];
 const BACKEND_ENTITY_LABELS = {
   products:"商品", partners:"取引先", prices:"単価", transactions:"取引",
   quotations:"見積", deliveryDestinations:"納品先", shipments:"出荷", documents:"帳票", freightRates:"運賃", invoices:"請求書",
   warehouses:"倉庫", inventoryMovements:"入出庫履歴", lots:"ロット", allocations:"在庫引当",
-  payments:"入金", processingOrders:"加工委託", auditLog:"操作履歴",
+  payments:"入金", processingOrders:"加工委託", purchases:"仕入", auditLog:"操作履歴",
 };
 function loadBackendConfig(){
   try {
@@ -1942,6 +1950,7 @@ function App(){
     ["deliveries","納品"],
     ["invoicing","請求"],
     ["processing","加工委託"],
+    ["purchases","仕入"],
     ["costcalc","原価・売値計算"],
     ["inventory","在庫"],
     // 入金タブは 2026-12-07 社長決定で画面から外した（入金データは0件だった）。データと同期・PaymentsTabのコードは残す
@@ -2027,6 +2036,7 @@ function App(){
       {tab==="deliveries" && <DeliveriesTab data={data} update={update} backendConfig={backendConfig}/>}
       {tab==="invoicing" && <InvoicingTab data={data} update={update} freeeConfig={freeeConfig} backendConfig={backendConfig} onNeedConfig={()=>setShowFreeeConfig(true)}/>}
       {tab==="processing" && <ProcessingTab data={data} update={update}/>}
+      {tab==="purchases" && <PurchasesTab data={data}/>}
       {tab==="costcalc" && <CostCalcTab data={data} update={update}/>}
       {tab==="inventory" && <InventoryTab data={data} update={update}/>}
       {tab==="products" && <ProductsTab data={data} update={update}/>}
@@ -7824,6 +7834,109 @@ function CostCalcTab({data,update}){
   );
 }
 
+// ==== 仕入タブ (2026-12-07) ====
+// 発注書の「2026年度【仕入】」シートから、共有DBのGAS(発注書の取り込み.gs)が記録した仕入を見る画面。
+// 入力・修正・削除は仕入シートで行う(ここでは変えない)。青果の取引・加工委託の原料に入っている仕入とは別の記録。
+const PURCHASE_CATEGORY_ORDER = ["原料","加工賃","包材","アスパラ","運賃","保管料"];
+function PurchasesTab({data}){
+  const [month,setMonth] = useState(today().slice(0,7));
+  const [basis,setBasis] = useState("received"); // received=入荷日の月 / pay=支払予定月
+  const [cat,setCat] = useState("");
+  const [showCancelled,setShowCancelled] = useState(false);
+  const [showProc,setShowProc] = useState(true);
+  // 加工委託の原料（青果発注書の「アグリヘッド(原料仕入れ)」列から自動で作られたもの・手で入れたもの）を、
+  // 仕入の行として毎回計算して並べる（保存しない。仕入シートには書かないので二重にならない）。2026-12-07 社長決定
+  const procRows = [];
+  if (showProc) (data.processingOrders||[]).forEach(o=>{
+    if (o.status==="cancelled" || o.cancelled) return;
+    (o.inputs||[]).forEach((inp,k)=>{
+      if (!inp.supplierId) return; // 自社の在庫から出した原料は仕入ではない
+      const prod = (data.products||[]).find(p=>p.id===inp.productId);
+      const qty = Number(inp.qty||0), unitPrice = Number(inp.unitCost||0);
+      procRows.push({ id:"proc-"+o.id+"-"+k, fromProcessing:true, purchaseNo:o.processingNo, category:"原料",
+        receivedDate:o.orderDate, supplierId:inp.supplierId, itemName:prod?prod.name:"?", qty, unit:prod?.unit||"",
+        unitPrice, amount:Math.round(qty*unitPrice), priceFromSheet:true, processingOrderId:o.id, payMonth:"", received:false,
+        note:o.source==="orderBook"?"青果発注書から（"+(o.orderBookLabel||"")+"）":"加工委託から", status:"active" });
+    });
+  });
+  const all = (data.purchases || []).concat(procRows);
+  const pname = id => ((data.partners||[]).find(p=>p.id===id)||{}).name || "-";
+  const monthOf = x => basis==="pay" ? (x.payMonth||"") : String(x.receivedDate||"").slice(0,7);
+  const list = all.filter(x => monthOf(x)===month && (!cat || x.category===cat) && (showCancelled || x.status!=="cancelled"))
+    .sort((a,b)=>String(a.receivedDate||"").localeCompare(String(b.receivedDate||"")) || String(a.purchaseNo||"").localeCompare(String(b.purchaseNo||"")));
+  const live = list.filter(x=>x.status!=="cancelled");
+  const total = live.reduce((t,x)=>t+Number(x.amount||0),0);
+  const byCat = {}, bySup = {};
+  live.forEach(x=>{
+    byCat[x.category||"-"] = (byCat[x.category||"-"]||0) + Number(x.amount||0);
+    const n = pname(x.supplierId); bySup[n] = (bySup[n]||0) + Number(x.amount||0);
+  });
+  const catKeys = PURCHASE_CATEGORY_ORDER.filter(k=>byCat[k]).concat(Object.keys(byCat).filter(k=>!PURCHASE_CATEGORY_ORDER.includes(k)));
+  const purposeCell = x => {
+    const po = x.processingOrderId && (data.processingOrders||[]).find(o=>o.id===x.processingOrderId);
+    const tx = x.transactionId && (data.transactions||[]).find(t=>t.id===x.transactionId);
+    return <>
+      {po && <div>加工委託 {po.processingNo}</div>}
+      {tx && <div>取引 {tx.transactionNo}</div>}
+      {x.purpose && !po && !tx && <div>{x.purpose}</div>}
+    </>;
+  };
+  return (
+    <div>
+      <div className="card">
+        <div className="flex-between" style={{marginBottom:8}}>
+          <h2 style={{border:"none",padding:0,margin:0}}>仕入</h2>
+          <div className="flex" style={{gap:8,alignItems:"center"}}>
+            <select value={basis} onChange={e=>setBasis(e.target.value)} style={{width:150}}>
+              <option value="received">入荷日の月で見る</option>
+              <option value="pay">支払予定月で見る</option>
+            </select>
+            <input type="month" value={month} onChange={e=>setMonth(e.target.value)} style={{width:140}}/>
+            <select value={cat} onChange={e=>setCat(e.target.value)} style={{width:110}}>
+              <option value="">全部の区分</option>
+              {PURCHASE_CATEGORY_ORDER.map(k=><option key={k} value={k}>{k}</option>)}
+            </select>
+            <label style={{fontWeight:"normal",fontSize:12}}><input type="checkbox" checked={showProc} onChange={e=>setShowProc(e.target.checked)}/> 加工委託の原料も出す</label>
+            <label style={{fontWeight:"normal",fontSize:12}}><input type="checkbox" checked={showCancelled} onChange={e=>setShowCancelled(e.target.checked)}/> 取消も表示</label>
+          </div>
+        </div>
+        <p style={{fontSize:11,color:"#666",margin:"0 0 8px"}}>
+          発注書の「2026年度【仕入】」シートに書いた仕入が、2分以内にここへ入ります。<strong>直す・消すときは仕入シートで</strong>行ってください（ここでは変えられません）。
+          「加工委託の原料も出す」にすると、加工委託（青果発注書の「アグリヘッド(原料仕入れ)」の列から自動で作られた分を含む）の原料も「加工委託から」の行として並びます。直すときは加工委託・青果発注書で行ってください。
+          原料を仕入シートにも書くと二重になるので、仕入シートには書かないでください。青果の販売の取引に入っている仕入（カワカミ蓮根からの直送分）はここには出ません。
+        </p>
+        <div className="summary-box" style={{gridTemplateColumns:`repeat(${Math.max(2,catKeys.length+1)},1fr)`}}>
+          <div className="item"><div className="lbl">合計（{live.length}件）</div><div className="val">{yen(total)}</div></div>
+          {catKeys.map(k=><div className="item" key={k}><div className="lbl">{k}</div><div className="val">{yen(byCat[k])}</div></div>)}
+        </div>
+        {Object.keys(bySup).length>0 && (
+          <div style={{fontSize:12,margin:"8px 0"}}>
+            仕入先ごと：{Object.keys(bySup).sort((a,b)=>bySup[b]-bySup[a]).map(n=>`${n} ${yen(bySup[n])}`).join("　／　")}
+          </div>
+        )}
+        {list.length===0 && <p style={{color:"#999",padding:10}}>この月の仕入はありません</p>}
+        {list.length>0 && <table>
+          <thead><tr><th>記録No.／加工委託No.</th><th>入荷日</th><th>区分</th><th>仕入先</th><th>品目</th><th className="text-right">数量</th><th className="text-right">単価</th><th className="text-right">金額</th><th>何のための仕入か</th><th>支払予定月</th><th>受取</th><th>備考</th></tr></thead>
+          <tbody>{list.map(x=>{
+            const cancelled = x.status==="cancelled";
+            return <tr key={x.id} style={cancelled?{color:"#999"}:undefined}>
+              <td style={{fontFamily:"monospace",fontSize:11}}>{x.purchaseNo}{x.fromProcessing && <div><span className="badge" style={{background:"#E8F0FE",color:"#1A56DB"}}>加工委託から</span></div>}{cancelled && <div><span className="badge badge-orange">取消</span></div>}</td>
+              <td>{fmtDate(x.receivedDate)}</td><td>{x.category}</td><td>{pname(x.supplierId)}</td><td>{x.itemName}</td>
+              <td className="text-right">{x.qty}{x.unit||""}</td>
+              <td className="text-right price">{yen(x.unitPrice)}{x.priceFromSheet?"":<div style={{fontSize:9,color:"#999"}}>単価マスタ</div>}</td>
+              <td className="text-right price" style={cancelled?{textDecoration:"line-through"}:undefined}>{yen(x.amount)}</td>
+              <td style={{fontSize:11}}>{purposeCell(x)}</td>
+              <td>{x.payMonth ? x.payMonth.replace("-","/") : "-"}</td>
+              <td>{x.received ? "✓" : ""}</td>
+              <td style={{fontSize:11}}>{x.note}{cancelled && x.cancelReason && <div>理由: {x.cancelReason}</div>}</td>
+            </tr>;
+          })}</tbody>
+        </table>}
+      </div>
+    </div>
+  );
+}
+
 function ProcessingTab({data,update}){
   const [editing,setEditing] = useState(null);
   const [search,setSearch] = useState("");
@@ -8270,6 +8383,22 @@ function ProcessingModal({order,data,onSave,onClose}){
               })}</tbody></table>
           </div>;
         })()}
+        {(()=>{
+          const ps = (data.purchases||[]).filter(x=>x.processingOrderId===o.id && x.status!=="cancelled");
+          if (!ps.length) return null;
+          const sum = ps.reduce((t,x)=>t+Number(x.amount||0),0);
+          return <div style={{marginTop:12}}>
+            <strong>④ この加工分の仕入（仕入シートのK列に加工委託Noを書いたもの）</strong>
+            <table style={{marginTop:4}}><thead><tr><th>記録No.</th><th>入荷日</th><th>区分</th><th>仕入先</th><th>品目</th><th className="text-right">数量</th><th className="text-right">金額</th></tr></thead>
+              <tbody>{ps.map(x=><tr key={x.id}>
+                <td>{x.purchaseNo}</td><td>{fmtDate(x.receivedDate)}</td><td>{x.category}</td>
+                <td>{((data.partners||[]).find(p=>p.id===x.supplierId)||{}).name||"-"}</td><td>{x.itemName}</td>
+                <td className="text-right">{x.qty}{x.unit||""}</td><td className="text-right price">{yen(x.amount)}</td></tr>)}
+                <tr><td colSpan={6} className="text-right"><strong>合計</strong></td><td className="text-right price"><strong>{yen(sum)}</strong></td></tr>
+              </tbody></table>
+            <div style={{fontSize:11,color:"#666"}}>※ 上の総原価には自動では足していません（原料・加工賃をこの画面でも入れていると二重になるため）。</div>
+          </div>;
+        })()}
         <div style={{fontSize:11,color:"#666",marginTop:6}}>
           内訳： 原料 {yen(Math.round(c.materialCost))} ／ 加工賃 {yen(Math.round(c.processingFee))} ／
           包材 {yen(Math.round(c.packagingCost))} ／ その他 {yen(Math.round(c.otherCost))}
@@ -8323,6 +8452,11 @@ function resolveAuditTargetName(data, targetType, targetId) {
         const prod = find(data.products, p=>p.id===rec.productId);
         label = `${rec.lotNo} / ${prod?.name||""}`;
       }
+      break;
+    }
+    case "purchase": {
+      rec = find(data.purchases, p=>p.id===targetId);
+      if (rec) label = `${rec.purchaseNo||""} / ${fmtDate(rec.receivedDate)} / ${rec.itemName||""} / ${yen(rec.amount)}`;
       break;
     }
     case "payment": {
