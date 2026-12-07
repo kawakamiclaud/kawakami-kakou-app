@@ -161,7 +161,7 @@ const SCHEMA_VERSION = 14;
 
 // 画面ヘッダーに出すビルド版数。改修したら必ずここを更新すること。
 // 「更新版を開けているか」をブラウザのキャッシュに惑わされず確認するための目印。
-const BUILD_LABEL = "2026-12-06 版（2）";
+const BUILD_LABEL = "2026-12-07 版";
 
 // 旧データ(v1)を新形式(v2/v3/v4/v5/v6/v7/v8)へ移行する。既存フィールドの欠損補完のみ行い、
 // 既にある値は絶対に上書きしない。v1→v8を1回のmigrateData()呼び出しで
@@ -1937,7 +1937,7 @@ function App(){
     ["processing","加工委託"],
     ["costcalc","原価・売値計算"],
     ["inventory","在庫"],
-    ["payments","入金"],
+    // 入金タブは 2026-12-07 社長決定で画面から外した（入金データは0件だった）。データと同期・PaymentsTabのコードは残す
     ["products","商品マスタ"],
     ["partners","取引先マスタ"],
     ["prices","単価マスタ"],
@@ -2022,7 +2022,6 @@ function App(){
       {tab==="processing" && <ProcessingTab data={data} update={update}/>}
       {tab==="costcalc" && <CostCalcTab data={data} update={update}/>}
       {tab==="inventory" && <InventoryTab data={data} update={update}/>}
-      {tab==="payments" && <PaymentsTab data={data} update={update}/>}
       {tab==="products" && <ProductsTab data={data} update={update}/>}
       {tab==="partners" && <PartnersTab data={data} update={update}/>}
       {tab==="prices" && <PricesTab data={data} update={update}/>}
