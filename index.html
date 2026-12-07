@@ -161,7 +161,7 @@ const SCHEMA_VERSION = 16;
 
 // 画面ヘッダーに出すビルド版数。改修したら必ずここを更新すること。
 // 「更新版を開けているか」をブラウザのキャッシュに惑わされず確認するための目印。
-const BUILD_LABEL = "2026-12-07 版（5）";
+const BUILD_LABEL = "2026-12-07 版（6）";
 
 // 旧データ(v1)を新形式(v2/v3/v4/v5/v6/v7/v8)へ移行する。既存フィールドの欠損補完のみ行い、
 // 既にある値は絶対に上書きしない。v1→v8を1回のmigrateData()呼び出しで
@@ -768,14 +768,28 @@ function itemSummaryWithQty(items, products, opts) {
 function freeeInvoiceUrl(inv) {
   return inv.freeeReportUrl || ("https://invoice.secure.freee.co.jp/reports/invoices/" + encodeURIComponent(inv.freeeInvoiceId));
 }
+// ---- 調整行（赤伝・返品・値引など。2026-12-07 社長「請求書発行前の段階で修正したい。赤伝等の対応の為」）----
+// 取引に無い行を、発行前に請求書の明細の最後へ足す。単価はマイナスも可。取引の数量（請求済み数量）には触らない。
+function adjustmentLine(a) {
+  const qty = Number(a.qty)||0, unitPrice = Number(a.unitPrice)||0;
+  return { isAdjustment:true, adjustmentId:a.id, transactionId:null, transactionItemId:null, productId:null,
+    transactionNo:"調整", transactionDate:a.date||"", sanchi:"", productName:String(a.description||""),
+    qty, unit:a.unit||"", unitPrice, amount:Math.round(qty*unitPrice), taxRate: Number(a.taxRate)===0.08 ? 0.08 : 0.10 };
+}
+// 発行した請求書の明細(items)に残す形
+function adjustmentInvoiceItem(l) {
+  return { isAdjustment:true, transactionId:null, transactionItemId:null, productId:null,
+    billedQty:l.qty, unit:l.unit||"", unitPrice:l.unitPrice, amount:l.amount, taxRate:l.taxRate,
+    lineDate:l.transactionDate||"", productName:l.productName };
+}
 function invoiceItemSummary(items, products) {
   if (!items || items.length === 0) return "-";
   const MAX = 3;
   const lines = items.slice(0, MAX).map((it, i) => {
     const p = it.productId ? (products||[]).find(x => x.id === it.productId) : null;
-    const name = it.isFreight ? "運賃" : (p ? p.name : "?");
+    const name = it.isAdjustment ? (it.productName || "調整") : (it.isFreight ? "運賃" : (it.productName || (p ? p.name : "?")));
     const qty = Number(it.billedQty) || 0;
-    const unit = p?.unit || "";
+    const unit = it.isAdjustment ? (it.unit || "") : (p?.unit || "");
     return <div key={i} style={{whiteSpace:"nowrap"}}>
       {name} <strong>{qty.toLocaleString()}</strong>{unit && <span style={{color:"#666"}}>{unit}</span>}
     </div>;
@@ -3918,6 +3932,29 @@ function buildBillableLines(t, partner, products, shipments) {
 function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
   const [issuingPdf,setIssuingPdf] = useState(false); // PDF発行の二重クリック防止
   const [invOpen,setInvOpen] = useState({}); // 明細を開いている取引先(画面を開き直すと全部閉じた状態に戻る)
+  // 調整行（赤伝・値引など）。キーは「対象月|お客様ID」。発行するまではこのパソコンにだけ保存する（共有DBへは送らない）。
+  // 発行すると請求書の明細(items)に isAdjustment の行として残り、このメモからは消える。
+  const ADJ_KEY = "kawakami_kakou_v3_invoiceAdjustments";
+  const [adjMap,setAdjMap] = useState(()=>{ try { return JSON.parse(localStorage.getItem(ADJ_KEY)||"{}")||{}; } catch(e) { return {}; } });
+  useEffect(()=>{ try { localStorage.setItem(ADJ_KEY, JSON.stringify(adjMap)); } catch(e) {} }, [adjMap]);
+  const [adjForm,setAdjForm] = useState(null); // {customerId, date, description, qty, unit, unitPrice, taxRate}
+  const adjKey = (cid, month) => (month||selectedMonth)+"|"+cid;
+  const clearAdj = (cid, month) => setAdjMap(m=>{ const n = {...m}; delete n[adjKey(cid, month)]; return n; });
+  const removeAdj = (cid, adjId) => setAdjMap(m=>({...m, [adjKey(cid)]: (m[adjKey(cid)]||[]).filter(a=>a.id!==adjId)}));
+  const saveAdj = () => {
+    const f = adjForm; if (!f) return;
+    const qty = Number(String(f.qty).replace(/[,\s]/g,""));
+    const price = Number(String(f.unitPrice).replace(/[,¥￥\s]/g,""));
+    const miss = [];
+    if (!String(f.description||"").trim()) miss.push("内容（例：赤伝 11/20 返品 C 10kg）");
+    if (!qty || isNaN(qty)) miss.push("数量（0以外の数字）");
+    if (String(f.unitPrice).trim()==="" || isNaN(price)) miss.push("単価（減らすときはマイナス。例：-2680）");
+    if (miss.length) { alert("次を入れてください。\n・"+miss.join("\n・")); return; }
+    const k = adjKey(f.customerId);
+    setAdjMap(m=>({...m, [k]: [...(m[k]||[]), {id:newId("adj"), date:f.date||"", description:String(f.description).trim(),
+      qty, unit:String(f.unit||"").trim(), unitPrice:price, taxRate: Number(f.taxRate)===0.08 ? 0.08 : 0.10}]}));
+    setAdjForm(null);
+  };
   const [selectedMonth,setSelectedMonth] = useState(new Date().toISOString().slice(0,7));
   const [customerFilter,setCustomerFilter] = useState("");
   const [sending,setSending] = useState(false); // 二重クリック防止
@@ -3964,6 +4001,16 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
   // 産地ごとにまとめて並べ替える(熊本 → 広島 → その他)。
   // ここで並べた順が、画面・請求書PDF・freeeの請求書すべての明細の順になる。
   Object.keys(byCust).forEach(id => byCust[id].lines.sort(bySanchiThenDate));
+  // 調整行（赤伝・値引など）を、そのお客様の明細の最後に足す。合計・消費税にも入る。
+  // 請求対象の明細が1つも無いお客様には足さない（調整行だけの請求書は作らない）。
+  Object.keys(byCust).forEach(id => {
+    (adjMap[adjKey(id)]||[]).forEach(a => {
+      const line = adjustmentLine(a);
+      byCust[id].lines.push(line);
+      byCust[id].total += line.amount;
+      if (line.taxRate===0.08) byCust[id].tax8 += line.amount; else byCust[id].tax10 += line.amount;
+    });
+  });
 
   // 同月・同客先で発行済(issued/reissued)のinvoice一覧(参考表示・取消用)
   // 取消済みの請求書も履歴として残して表示する(証憑の記録なので画面から消さない)。
@@ -4074,7 +4121,8 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
           d.shipments = (d.shipments||[]).map(s =>
             freightShipmentIds.includes(s.id) ? {...s, freightInvoicedAt: now} : s);
         }
-        const txIds = [...new Set(invoiceLineItems.map(l=>l.transactionId))];
+        g.lines.filter(l=>l.isAdjustment).forEach(l=>invoiceLineItems.push(adjustmentInvoiceItem(l)));
+        const txIds = [...new Set(invoiceLineItems.map(l=>l.transactionId).filter(Boolean))];
         d.invoices = d.invoices || [];
         const original = d.invoices.filter(i=>i.status==="cancelled" && i.txIds.some(id=>txIds.includes(id)))
           .sort((a,b)=>new Date(b.cancelledAt)-new Date(a.cancelledAt))[0] || null;
@@ -4096,6 +4144,7 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
           after:{invoiceNo, customerId, txIds, total, issueMethod:"pdf", pdfUrl:saved.url}});
         return d;
       }, null, {waitForSync:true}).then(warnIfInvoiceNotSynced);
+      clearAdj(customerId, selectedMonth);
       if (confirm(`請求書PDFを保存しました。\n\n請求No: ${invoiceNo}\nファイル: ${saved.name}\n保存先: 請求書PDF / ${saved.folder}\n\nドライブで開きますか？`)) {
         window.open(saved.url, "_blank");
       }
@@ -4139,11 +4188,11 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
           rows.push([
             inv.invoiceNo, cname, inv.targetMonth, st, issued,
             tx?.transactionNo||"", tx?.transactionDate||"", tx?.sanchi||"",
-            li.isFreight ? `運賃 (${sh?.shipmentNo||""})` : (p?.name||"(削除された商品)"),
-            li.billedQty, li.isFreight ? "式" : (p?.unit||""),
+            li.isAdjustment ? (li.productName||"調整") : (li.isFreight ? `運賃 (${sh?.shipmentNo||""})` : (li.productName||p?.name||"(削除された商品)")),
+            li.billedQty, li.isAdjustment ? (li.unit||"") : (li.isFreight ? "式" : (p?.unit||"")),
             li.unitPrice, li.amount,
             li.taxRate===0.08 ? "8%" : "10%",
-            li.isFreight ? "運賃" : "商品",
+            li.isAdjustment ? "調整" : (li.isFreight ? "運賃" : "商品"),
           ]);
         });
       });
@@ -4377,10 +4426,10 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
         const shipment = li.isFreight ? (data.shipments||[]).find(s=>s.id===li.shipmentId) : null;
         const tx = (data.transactions||[]).find(t=>t.id===li.transactionId);
         return {
-          transactionDate: li.lineDate || tx?.transactionDate || inv.issuedAt?.slice(0,10) || "",
+          transactionDate: li.isAdjustment ? (li.lineDate||"") : (li.lineDate || tx?.transactionDate || inv.issuedAt?.slice(0,10) || ""),
           productName: li.isFreight ? `運賃 (${shipment?.shipmentNo||""})` : (li.productName || p?.name || "(削除された商品)"),
           sanchi: tx?.sanchi || "", isFreightLine: !!li.isFreight,
-          qty: li.billedQty, unit: li.isFreight ? "式" : (p?.unit||""),
+          qty: li.billedQty, unit: li.isAdjustment ? (li.unit||"") : (li.isFreight ? "式" : (p?.unit||"")),
           unitPrice: li.unitPrice, amount: li.amount, taxRate: li.taxRate,
         };
       });
@@ -4456,7 +4505,7 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
     }
     const gasLines = target.lines.map(line => {
       const d0 = new Date(line.transactionDate);
-      const md = isNaN(d0) ? "" : (d0.getMonth()+1)+"/"+d0.getDate()+"納品 ";
+      const md = isNaN(d0) ? "" : (d0.getMonth()+1)+"/"+d0.getDate()+(line.isAdjustment ? " " : "納品 ");
       return {
         description: (md + (line.productName||"") + (line.sanchi ? " "+line.sanchi+"分" : "")).slice(0, 255),
         quantity: Number(line.qty)||0,
@@ -4543,7 +4592,8 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
           d.shipments = (d.shipments||[]).map(s =>
             freightShipmentIds.includes(s.id) ? {...s, freightInvoicedAt: now} : s);
         }
-        const txIds = [...new Set(invoiceLineItems.map(l=>l.transactionId))];
+        target.lines.filter(l=>l.isAdjustment).forEach(l=>invoiceLineItems.push(adjustmentInvoiceItem(l)));
+        const txIds = [...new Set(invoiceLineItems.map(l=>l.transactionId).filter(Boolean))];
         d.invoices = d.invoices || [];
         // 取消済のいずれかの請求と対象取引が重複する場合は「再発行」として元請求に紐づける
         const original = d.invoices.filter(i=>i.status==="cancelled" && i.txIds.some(id=>txIds.includes(id)))
@@ -4561,6 +4611,7 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
         d = addAuditLog(d, {action:"invoice_issue", targetType:"invoice", targetId:invoiceId, before:null, after:{invoiceNo, customerId:target.customerId, txIds, total}});
         return d;
       }, null, {waitForSync:true}).then(warnIfInvoiceNotSynced);
+      clearAdj(target.customerId, target.month);
       alert((freeeReused
         ? "この請求Noはfreeeに作成済みだったので、作成済みの請求書を記録しました（二重には作っていません）。"
         : "freeeに請求書を作成しました。")
@@ -4740,7 +4791,9 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
                 <span className="price" style={{fontSize:14}}>税抜: {yen(g.total)}</span>
                 <span style={{fontSize:12,color:"#888"}}>消費税: ¥{totalTax.toLocaleString()}</span>
                 <span className="price" style={{fontSize:16}}>税込: {yen(g.total+totalTax)}</span>
-                <button className="btn btn-primary btn-sm" onClick={()=>openPreview(id, g)}>請求書発行(freee)</button>
+                <button className="btn btn-sm" title="赤伝・返品・値引など、取引に無い行を足す（マイナスも可）"
+                  onClick={()=>{ setInvOpen(o=>({...o,[id]:true})); setAdjForm({customerId:id, date:"", description:"赤伝 ", qty:1, unit:"式", unitPrice:"", taxRate:"0.08"}); }}>＋調整行（赤伝・値引）</button>
+                <button className="btn btn-primary btn-sm" style={{marginLeft:4}} onClick={()=>openPreview(id, g)}>請求書発行(freee)</button>
                 {/* freeeを使わずに請求書PDFを発行してGoogleドライブへ保存する。請求済みの扱いはfreee発行と同じ。 */}
                 <button className="btn btn-primary btn-sm" style={{marginLeft:4}} disabled={issuingPdf}
                   onClick={()=>issueInvoicePdf(id, g)}>{issuingPdf?"PDF発行中...":"請求書PDF発行"}</button>
@@ -4748,19 +4801,40 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
             </div>
             {invOpen[id] && (
             <table>
-              <thead><tr><th>納品日</th><th>取引No.</th><th>産地</th><th>品目</th><th className="text-right">単価</th><th className="text-right">請求数量</th><th className="text-right">請求金額</th></tr></thead>
+              <thead><tr><th>納品日</th><th>取引No.</th><th>産地</th><th>品目</th><th className="text-right">単価</th><th className="text-right">請求数量</th><th className="text-right">請求金額</th><th></th></tr></thead>
               <tbody>
-                {g.lines.map((line,i)=><tr key={i}>
-                  <td>{fmtDate(line.transactionDate)}</td>
-                  <td>{line.transactionNo}</td>
+                {g.lines.map((line,i)=><tr key={i} style={line.isAdjustment?{background:"#FFF5F5"}:undefined}>
+                  <td>{line.transactionDate ? fmtDate(line.transactionDate) : "-"}</td>
+                  <td>{line.isAdjustment ? <span className="badge badge-orange">調整</span> : line.transactionNo}</td>
                   <td>{line.sanchi}</td>
                   <td style={{fontSize:11}}>{line.productName}</td>
                   <td className="text-right">{yen(line.unitPrice)}</td>
                   <td className="text-right">{line.qty}{line.unit}</td>
-                  <td className="text-right price">{yen(line.amount)}</td>
+                  <td className="text-right price" style={line.amount<0?{color:"#C0392B"}:undefined}>{yen(line.amount)}</td>
+                  <td>{line.isAdjustment && <button className="btn btn-sm" onClick={()=>removeAdj(id, line.adjustmentId)}>消す</button>}</td>
                 </tr>)}
               </tbody>
             </table>
+            )}
+            {adjForm && adjForm.customerId===id && (
+              <div style={{marginTop:8,padding:10,background:"#FFF5F5",border:"1px solid #F5C2C2",borderRadius:4}}>
+                <div style={{fontSize:12,marginBottom:6}}>
+                  <strong>調整行を足す（赤伝・返品・値引など）</strong>　減らすときは単価をマイナスにします（例：-2680）。
+                  この行は請求書・freeeの明細の最後に載ります。取引の数量・請求済みの数量は変わりません。発行するまではこのパソコンだけに残ります。
+                </div>
+                <div className="flex" style={{gap:6,alignItems:"flex-end",flexWrap:"wrap"}}>
+                  <label style={{fontSize:11}}>日付（空欄可）<input type="date" value={adjForm.date} onChange={e=>setAdjForm({...adjForm,date:e.target.value})} style={{width:140}}/></label>
+                  <label style={{fontSize:11}}>内容<input value={adjForm.description} onChange={e=>setAdjForm({...adjForm,description:e.target.value})} placeholder="赤伝 11/20 返品 C 10kg" style={{width:260}}/></label>
+                  <label style={{fontSize:11}}>数量<input value={adjForm.qty} onChange={e=>setAdjForm({...adjForm,qty:e.target.value})} style={{width:70}}/></label>
+                  <label style={{fontSize:11}}>単位<input value={adjForm.unit} onChange={e=>setAdjForm({...adjForm,unit:e.target.value})} style={{width:60}}/></label>
+                  <label style={{fontSize:11}}>単価（円）<input value={adjForm.unitPrice} onChange={e=>setAdjForm({...adjForm,unitPrice:e.target.value})} placeholder="-2680" style={{width:100}}/></label>
+                  <label style={{fontSize:11}}>税率<select value={adjForm.taxRate} onChange={e=>setAdjForm({...adjForm,taxRate:e.target.value})} style={{width:110}}>
+                    <option value="0.08">8%（軽減）</option><option value="0.10">10%</option></select></label>
+                  <span style={{fontSize:12,paddingBottom:6}}>金額 {(()=>{ const q=Number(String(adjForm.qty).replace(/[,\s]/g,"")), pr=Number(String(adjForm.unitPrice).replace(/[,¥￥\s]/g,"")); return isNaN(q)||isNaN(pr) ? "-" : yen(Math.round(q*pr)); })()}</span>
+                  <button className="btn btn-primary btn-sm" onClick={saveAdj}>追加</button>
+                  <button className="btn btn-sm" onClick={()=>setAdjForm(null)}>やめる</button>
+                </div>
+              </div>
             )}
           </div>
         );
@@ -4890,7 +4964,7 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
             <thead><tr><th>納品日</th><th>取引No.</th><th>品目</th><th className="text-right">数量</th><th className="text-right">金額</th></tr></thead>
             <tbody>
               {preview.lines.map((line,i)=><tr key={i}>
-                <td>{fmtDate(line.transactionDate)}</td><td>{line.transactionNo}</td>
+                <td>{line.transactionDate ? fmtDate(line.transactionDate) : "-"}</td><td>{line.transactionNo}</td>
                 <td style={{fontSize:11}}>{line.productName}</td>
                 <td className="text-right">{line.qty}{line.unit}</td>
                 <td className="text-right price">{yen(line.amount)}</td>
