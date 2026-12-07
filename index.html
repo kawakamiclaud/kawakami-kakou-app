@@ -161,7 +161,7 @@ const SCHEMA_VERSION = 16;
 
 // 画面ヘッダーに出すビルド版数。改修したら必ずここを更新すること。
 // 「更新版を開けているか」をブラウザのキャッシュに惑わされず確認するための目印。
-const BUILD_LABEL = "2026-12-07 版（3）";
+const BUILD_LABEL = "2026-12-07 版（5）";
 
 // 旧データ(v1)を新形式(v2/v3/v4/v5/v6/v7/v8)へ移行する。既存フィールドの欠損補完のみ行い、
 // 既にある値は絶対に上書きしない。v1→v8を1回のmigrateData()呼び出しで
@@ -954,7 +954,7 @@ function buildDeliveryNoteLinesFromTx(tx, products){
     const qty = Number(it.deliveredQty)||0;
     const unitPrice = Number(it.salePrice)||0;
     return {
-      productName: p?.name||"?", unit: it.unit||p?.unit||"",
+      productName: productNameForSanchi(p?.name||"?", tx.sanchi), unit: it.unit||p?.unit||"",
       qty, unitPrice, amount: qty*unitPrice,
       taxRate: p?.taxRate===0.08 ? 0.08 : 0.10,
       transactionDate: tx.transactionDate, sanchi: tx.sanchi,
@@ -1576,7 +1576,7 @@ function buildQuotationSnapshot(q, data) {
   const items = (q.items||[]).map(it => {
     const p = data.products.find(x=>x.id===it.productId);
     return {
-      productName: p?.name || "?", unit: it.unit || p?.unit || "",
+      productName: productNameForSanchi(p?.name || "?", q.sanchi), unit: it.unit || p?.unit || "",
       qty: Number(it.qty)||0, unitPrice: Number(it.salePrice)||0,
       taxRate: Number(it.taxRate)===0.08 ? 0.08 : 0.10,
       discountAmount: Number(it.discountAmount)||0, amount: Number(it.amount)||0,
@@ -1606,7 +1606,7 @@ function buildPurchaseOrderSnapshot(tx, supplierId, data, documentNo) {
     const p = data.products.find(x=>x.id===it.productId);
     const amount = Number(it.qty||0)*Number(it.purchasePrice||0);
     return {
-      productName: p?.name||"?", unit: p?.unit||"", qty: Number(it.qty)||0,
+      productName: productNameForSanchi(p?.name||"?", tx.sanchi), unit: p?.unit||"", qty: Number(it.qty)||0,
       purchasePrice: Number(it.purchasePrice)||0, amount,
       taxRate: p?.taxRate===0.08 ? 0.08 : 0.10, note: it.note||"",
     };
@@ -1641,7 +1641,7 @@ function buildDeliveryNoteSnapshot(shipment, tx, data) {
     const unitPrice = Number(txItem?.salePrice)||0;
     const qty = Number(si.deliveredQty)||0;
     return {
-      productName: p?.name||"?", unit: p?.unit||"", qty, unitPrice, amount: qty*unitPrice,
+      productName: productNameForSanchi(p?.name||"?", tx.sanchi), unit: p?.unit||"", qty, unitPrice, amount: qty*unitPrice,
       taxRate: p?.taxRate===0.08 ? 0.08 : 0.10,
     };
   });
@@ -3775,6 +3775,19 @@ function freightBillableLinesFor(t, partner, shipments) {
 // 産地の書き方が「熊本」と「熊本県産」で混在しているので、頭に県名が来ているかだけを見る。
 // 運賃行にも取引の産地が入っているので、その産地のかたまりの中に並ぶ。
 const SANCHI_ORDER = ["熊本", "広島"];
+// ---- 品目名の頭の「○○県産」を取引の産地に合わせる（2026-12-07 社長決定）----
+// 商品マスタは「熊本県産れんこん「幸祝」C 10kg」の1つを熊本・広島で共用しているので、
+// 広島の出荷では帳票・画面に「広島県産れんこん…」と出す。マスタの名前は変えない。
+// 産地が熊本・広島のときだけ置き換える（それ以外の産地・県名で始まらない品目はそのまま）。
+function productNameForSanchi(name, sanchi) {
+  const n = String(name==null?"":name);
+  const sv = String(sanchi==null?"":sanchi).trim();
+  const pref = SANCHI_ORDER.find(k => sv.indexOf(k)===0);
+  if (!pref) return n;
+  const m = n.match(/^(熊本|広島)県産/);
+  if (!m || m[1]===pref) return n;
+  return pref + "県産" + n.slice(m[0].length);
+}
 function sanchiRank(s) {
   const v = String(s==null?"":s).trim();
   for (let i=0;i<SANCHI_ORDER.length;i++) if (v.indexOf(SANCHI_ORDER[i])===0) return i;
@@ -3892,7 +3905,7 @@ function buildBillableLines(t, partner, products, shipments) {
     const rate = (p?.taxRate===0.08) ? 0.08 : 0.10;
     return {
       transactionId: t.id, transactionItemId: it.id, productId: it.productId,
-      productName: p?.name||"?", unit: p?.unit||"",
+      productName: productNameForSanchi(p?.name||"?", t.sanchi), unit: p?.unit||"",
       qty, unitPrice, amount, taxRate: rate,
       // transactionDate は「請求書に出す日付」。納品日にする（出荷日は shipDate に残す）
       transactionNo: t.transactionNo, transactionDate: invoiceLineDate(t), shipDate: t.transactionDate, sanchi: t.sanchi,
@@ -4041,7 +4054,7 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
             const fl = freshLines.find(l=>l.transactionItemId===it.id);
             if (!fl) return it;
             invoiceLineItems.push({transactionId:t.id, transactionItemId:it.id, productId:it.productId,
-              billedQty:fl.qty, unitPrice:fl.unitPrice, amount:fl.amount, taxRate:fl.taxRate, lineDate:fl.transactionDate});
+              billedQty:fl.qty, unitPrice:fl.unitPrice, amount:fl.amount, taxRate:fl.taxRate, lineDate:fl.transactionDate, productName:fl.productName});
             return {...it, invoicedQty: Number(it.invoicedQty||0) + fl.qty};
           });
           freshLines.filter(l=>l.isFreight).forEach(fl=>{
@@ -4365,7 +4378,7 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
         const tx = (data.transactions||[]).find(t=>t.id===li.transactionId);
         return {
           transactionDate: li.lineDate || tx?.transactionDate || inv.issuedAt?.slice(0,10) || "",
-          productName: li.isFreight ? `運賃 (${shipment?.shipmentNo||""})` : (p?.name || "(削除された商品)"),
+          productName: li.isFreight ? `運賃 (${shipment?.shipmentNo||""})` : (li.productName || p?.name || "(削除された商品)"),
           sanchi: tx?.sanchi || "", isFreightLine: !!li.isFreight,
           qty: li.billedQty, unit: li.isFreight ? "式" : (p?.unit||""),
           unitPrice: li.unitPrice, amount: li.amount, taxRate: li.taxRate,
@@ -4505,6 +4518,7 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
             invoiceLineItems.push({
               transactionId: t.id, transactionItemId: it.id, productId: it.productId,
               billedQty: fl.qty, unitPrice: fl.unitPrice, amount: fl.amount, taxRate: fl.taxRate, lineDate: fl.transactionDate,
+              productName: fl.productName,
             });
             return {...it, invoicedQty: Number(it.invoicedQty||0) + fl.qty};
           });
@@ -7854,9 +7868,10 @@ function PurchasesTab({data}){
       const prod = (data.products||[]).find(p=>p.id===inp.productId);
       const qty = Number(inp.qty||0), unitPrice = Number(inp.unitCost||0);
       procRows.push({ id:"proc-"+o.id+"-"+k, fromProcessing:true, purchaseNo:o.processingNo, category:"原料",
-        receivedDate:o.orderDate, supplierId:inp.supplierId, itemName:prod?prod.name:"?", qty, unit:prod?.unit||"",
+        receivedDate:o.orderDate, supplierId:inp.supplierId, itemName:prod?productNameForSanchi(prod.name, o.sanchi):"?", qty, unit:prod?.unit||"",
         unitPrice, amount:Math.round(qty*unitPrice), priceFromSheet:true, processingOrderId:o.id, payMonth:"", received:false,
-        note:o.source==="orderBook"?"青果発注書から（"+(o.orderBookLabel||"")+"）":"加工委託から", status:"active" });
+        sanchi:o.sanchi||"",
+        note:o.source==="orderBook"?String(o.orderBookSheet||"青果発注書").replace(/^\d+年度/,"").replace(/[【】]/g,"")+"から（"+(o.orderBookLabel||"")+"）":"加工委託から", status:"active" });
     });
   });
   const all = (data.purchases || []).concat(procRows);
@@ -7866,9 +7881,10 @@ function PurchasesTab({data}){
     .sort((a,b)=>String(a.receivedDate||"").localeCompare(String(b.receivedDate||"")) || String(a.purchaseNo||"").localeCompare(String(b.purchaseNo||"")));
   const live = list.filter(x=>x.status!=="cancelled");
   const total = live.reduce((t,x)=>t+Number(x.amount||0),0);
-  const byCat = {}, bySup = {};
+  const byCat = {}, bySup = {}, bySanchi = {};
   live.forEach(x=>{
     byCat[x.category||"-"] = (byCat[x.category||"-"]||0) + Number(x.amount||0);
+    if (x.sanchi) bySanchi[x.sanchi] = (bySanchi[x.sanchi]||0) + Number(x.amount||0);
     const n = pname(x.supplierId); bySup[n] = (bySup[n]||0) + Number(x.amount||0);
   });
   const catKeys = PURCHASE_CATEGORY_ORDER.filter(k=>byCat[k]).concat(Object.keys(byCat).filter(k=>!PURCHASE_CATEGORY_ORDER.includes(k)));
@@ -7912,16 +7928,17 @@ function PurchasesTab({data}){
         {Object.keys(bySup).length>0 && (
           <div style={{fontSize:12,margin:"8px 0"}}>
             仕入先ごと：{Object.keys(bySup).sort((a,b)=>bySup[b]-bySup[a]).map(n=>`${n} ${yen(bySup[n])}`).join("　／　")}
+            {Object.keys(bySanchi).length>0 && <div>原料の産地ごと：{Object.keys(bySanchi).map(n=>`${n} ${yen(bySanchi[n])}`).join("　／　")}</div>}
           </div>
         )}
         {list.length===0 && <p style={{color:"#999",padding:10}}>この月の仕入はありません</p>}
         {list.length>0 && <table>
-          <thead><tr><th>記録No.／加工委託No.</th><th>入荷日</th><th>区分</th><th>仕入先</th><th>品目</th><th className="text-right">数量</th><th className="text-right">単価</th><th className="text-right">金額</th><th>何のための仕入か</th><th>支払予定月</th><th>受取</th><th>備考</th></tr></thead>
+          <thead><tr><th>記録No.／加工委託No.</th><th>入荷日</th><th>区分</th><th>仕入先</th><th>産地</th><th>品目</th><th className="text-right">数量</th><th className="text-right">単価</th><th className="text-right">金額</th><th>何のための仕入か</th><th>支払予定月</th><th>受取</th><th>備考</th></tr></thead>
           <tbody>{list.map(x=>{
             const cancelled = x.status==="cancelled";
             return <tr key={x.id} style={cancelled?{color:"#999"}:undefined}>
               <td style={{fontFamily:"monospace",fontSize:11}}>{x.purchaseNo}{x.fromProcessing && <div><span className="badge" style={{background:"#E8F0FE",color:"#1A56DB"}}>加工委託から</span></div>}{cancelled && <div><span className="badge badge-orange">取消</span></div>}</td>
-              <td>{fmtDate(x.receivedDate)}</td><td>{x.category}</td><td>{pname(x.supplierId)}</td><td>{x.itemName}</td>
+              <td>{fmtDate(x.receivedDate)}</td><td>{x.category}</td><td>{pname(x.supplierId)}</td><td>{x.sanchi||"-"}</td><td>{x.itemName}</td>
               <td className="text-right">{x.qty}{x.unit||""}</td>
               <td className="text-right price">{yen(x.unitPrice)}{x.priceFromSheet?"":<div style={{fontSize:9,color:"#999"}}>単価マスタ</div>}</td>
               <td className="text-right price" style={cancelled?{textDecoration:"line-through"}:undefined}>{yen(x.amount)}</td>
