@@ -161,7 +161,7 @@ const SCHEMA_VERSION = 16;
 
 // 画面ヘッダーに出すビルド版数。改修したら必ずここを更新すること。
 // 「更新版を開けているか」をブラウザのキャッシュに惑わされず確認するための目印。
-const BUILD_LABEL = "2026-12-07 版（6）";
+const BUILD_LABEL = "2026-12-07 版（7）";
 
 // 旧データ(v1)を新形式(v2/v3/v4/v5/v6/v7/v8)へ移行する。既存フィールドの欠損補完のみ行い、
 // 既にある値は絶対に上書きしない。v1→v8を1回のmigrateData()呼び出しで
@@ -1372,6 +1372,12 @@ function saveBackendConfigLS(c){
 async function backendCall(config, payload){
   const res = await fetch(config.url, { method:"POST", body: JSON.stringify({ accessCode: config.accessCode, ...payload }) });
   return await res.json();
+}
+// 請求書の発行前に、共有DBの「発注書の取り込み」を5分休ませる(2026-12-07)。
+// 取り込み中は共有DBが順番待ちになり、請求Noの採番や保存が遅くなるため。結果は待たない（失敗しても発行はできる）。
+function backendPauseOrderBook(config){
+  if (!config?.url || !config?.accessCode) return;
+  try { backendCall(config, {action:"pauseOrderBook"}).catch(()=>{}); } catch(e) {}
 }
 async function backendPing(config){
   try { const r = await backendCall(config, {action:"ping"}); return !!(r && r.ok); }
@@ -4027,6 +4033,7 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
       alert("freeeへの送信には共有データベースの設定が必要です。\n設定タブでWeb App URLとアクセスコードを入力してください。\n（freeeとの接続は、共有データベースのスプレッドシートの「freee連携」メニューで設定します）");
       return;
     }
+    backendPauseOrderBook(backendConfig);
     const totalTax = Math.floor(g.tax8*0.08) + Math.floor(g.tax10*0.10);
     setPreview({customerId, lines:g.lines, tax8:g.tax8, tax10:g.tax10, totalTax, total:g.total});
   };
@@ -4054,6 +4061,7 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
     const customer = data.partners.find(p=>p.id===customerId);
     if (!customer) { alert("お客様が見つかりません"); return; }
     if (!g.lines || g.lines.length===0) { alert("請求対象の明細がありません"); return; }
+    backendPauseOrderBook(backendConfig);
 
     const totalTax = Math.floor(g.tax8*0.08) + Math.floor(g.tax10*0.10);
     const total = g.total + totalTax;
