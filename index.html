@@ -157,11 +157,11 @@ const INITIAL_DATA = {
   "freeeErrorLog": []
 };
 
-const SCHEMA_VERSION = 14;
+const SCHEMA_VERSION = 15;
 
 // 画面ヘッダーに出すビルド版数。改修したら必ずここを更新すること。
 // 「更新版を開けているか」をブラウザのキャッシュに惑わされず確認するための目印。
-const BUILD_LABEL = "2026-12-07 版";
+const BUILD_LABEL = "2026-12-07 版（2）";
 
 // 旧データ(v1)を新形式(v2/v3/v4/v5/v6/v7/v8)へ移行する。既存フィールドの欠損補完のみ行い、
 // 既にある値は絶対に上書きしない。v1→v8を1回のmigrateData()呼び出しで
@@ -401,6 +401,9 @@ function migrateData(raw) {
   if (fromVersion < 14) d.meta.migratedAtV14 = new Date().toISOString();
   d.partners = (d.partners || []).map(p => ({ ...p, leadTimeDays: p.leadTimeDays ?? null }));
   d.processingOrders = (d.processingOrders || []).map(o => ({ ...o, yieldKg: o.yieldKg ?? null }));
+  // v15 (2026-12-07): freeeの請求書番号と請求書画面のURLを請求書に残す（一覧からfreeeへ飛ぶため）
+  if (fromVersion < 15) d.meta.migratedAtV15 = new Date().toISOString();
+  d.invoices = (d.invoices || []).map(i => ({ ...i, freeeInvoiceNumber: i.freeeInvoiceNumber ?? null, freeeReportUrl: i.freeeReportUrl ?? null }));
   d.meta.schemaVersion = SCHEMA_VERSION;
   d.meta.appKey = APP_KEY;
   return d;
@@ -753,6 +756,10 @@ function itemSummaryWithQty(items, products, opts) {
 // ---- 発行済請求書の一覧用。請求書レコードのitems(発行時に凍結した明細)から
 // 「品名 数量」を組み立てる。取引の明細と項目名が違う(qtyではなくbilledQty、
 // 単位を持たない、運賃行はproductIdがnull)ので、itemSummaryWithQtyとは別に用意している。 ----
+// freeeの請求書画面のURL。発行時にfreeeが返したURLがあればそれ、無ければ（2026-12-07より前の発行分）請求書IDから作る。
+function freeeInvoiceUrl(inv) {
+  return inv.freeeReportUrl || ("https://invoice.secure.freee.co.jp/reports/invoices/" + encodeURIComponent(inv.freeeInvoiceId));
+}
 function invoiceItemSummary(items, products) {
   if (!items || items.length === 0) return "-";
   const MAX = 3;
@@ -4467,6 +4474,8 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
         return;
       }
       const freeeInvoiceId = j.result && j.result.freeeInvoiceId;
+      const freeeInvoiceNumber = (j.result && j.result.invoiceNumber) || null;
+      const freeeReportUrl = (j.result && j.result.reportUrl) || null;
       const freeeReused = !!(j.result && j.result.reused);
       const now = new Date().toISOString();
       await update(d=>{
@@ -4520,7 +4529,7 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
           txIds, items: invoiceLineItems, issuedAt: now, status: original ? "reissued" : "issued",
           subtotalByTaxRate, taxByTaxRate, total,
           cancelReason: null, cancelledAt: null, cancelledBy: null,
-          originalInvoiceId: original ? original.id : null, freeeInvoiceId, freeeSentAt: now,
+          originalInvoiceId: original ? original.id : null, freeeInvoiceId, freeeInvoiceNumber, freeeReportUrl, freeeSentAt: now,
           // Phase C: freee送信/取消ステータス管理用フィールド。この時点でfreeeへの送信自体は成功しているためsent。
           freeeSendStatus: "sent", freeeCancelStatus: "not_applicable",
           freeeCancelledAt: null, freeeCancelledBy: null, freeeCancelError: null, retryable: false, lastSyncedAt: null,
@@ -4750,7 +4759,7 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
                 <td>{inv.invoiceNo}</td>
                 <td>{c?.name||"-"}</td>
                 <td className="text-right price">{yen(inv.total)}</td>
-                <td style={{fontFamily:"monospace"}}>{inv.freeeInvoiceId}</td>
+                <td style={{fontFamily:"monospace"}}><a href={freeeInvoiceUrl(inv)} target="_blank" rel="noreferrer">{inv.freeeInvoiceNumber || inv.freeeInvoiceId}</a></td>
                 <td>{inv.cancelledAt ? new Date(inv.cancelledAt).toLocaleString('ja-JP') : "-"}</td>
                 <td>
                   <button className="btn btn-primary btn-sm" onClick={()=>setFreeeConfirmTarget(inv)}>freee側で取消確認済みにする</button>
@@ -4822,7 +4831,9 @@ function InvoicingTab({data,update,freeeConfig,backendConfig,onNeedConfig}){
               <td style={{fontSize:11}}>
                 {inv.issueMethod==="pdf"
                   ? (inv.pdfUrl ? <a href={inv.pdfUrl} target="_blank" rel="noreferrer">PDF（ドライブ）</a> : "PDF")
-                  : (inv.freeeInvoiceId ? `freee (ID:${inv.freeeInvoiceId})` : "-")}
+                  : (inv.freeeInvoiceId
+                      ? <a href={freeeInvoiceUrl(inv)} target="_blank" rel="noreferrer" title="freeeの請求書を開く">{inv.freeeInvoiceNumber || `freee (ID:${inv.freeeInvoiceId})`}</a>
+                      : "-")}
               </td>
               <td>{inv.issuedAt ? new Date(inv.issuedAt).toLocaleString('ja-JP') : "-"}</td>
               <td>
